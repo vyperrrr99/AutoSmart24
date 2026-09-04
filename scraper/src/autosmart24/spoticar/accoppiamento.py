@@ -308,87 +308,149 @@ def passata_stretta(
     volesse rimettere il controllo sul modello deve prima rimisurare, non
     fidarsi di questo commento.
     """
-    gia_accoppiati_sp = set(
-        session.execute(
-            select(SpoticarMatch.spoticar_ref).where(SpoticarMatch.broken_at.is_(None))
-        ).scalars()
-    )
-    gia_accoppiati_as = set(
-        session.execute(
-            select(SpoticarMatch.listing_id).where(SpoticarMatch.broken_at.is_(None))
-        ).scalars()
-    )
+    # Si caricano *tutti* gli accoppiamenti, rotti compresi: i rotti non
+    # occupano piu' un lato (quindi non filtrano i candidati) ma la loro riga
+    # esiste ancora, e il vincolo di unicita' su (spoticar_ref, listing_id)
+    # impedisce di scriverne una seconda per la stessa coppia. Se la coppia
+    # torna a essere l'unica compatibile, si riattiva la riga che c'e' invece
+    # di aggiungerne una gemella.
+    tutti = list(session.execute(select(SpoticarMatch)).scalars())
+    esistenti = {(m.spoticar_ref, m.listing_id): m for m in tutti}
+    gia_accoppiati_sp = {m.spoticar_ref for m in tutti if m.broken_at is None}
+    gia_accoppiati_as = {m.listing_id for m in tutti if m.broken_at is None}
+    attivi_per_ref, attivi_per_listing = _indicizza_attivi(tutti)
 
-    nuovi = 0
     coppie = session.execute(
         select(SpoticarDealerMap.geo_code, SpoticarDealerMap.dealer_id)
         .where(SpoticarDealerMap.confirmed.is_(True))
+        .order_by(SpoticarDealerMap.geo_code, SpoticarDealerMap.dealer_id)
     ).all()
+    if not coppie:
+        session.flush()
+        return 0
 
-    for geo_code, dealer_id in coppie:
-        candidati_sp = [
-            r for r in session.execute(
-                select(SpoticarListing).where(
-                    SpoticarListing.dealer_geo_code == geo_code,
-                    SpoticarListing.status == "active",
-                )
-            ).scalars()
-            if r.ref not in gia_accoppiati_sp
-        ]
-        candidati_as = [
-            r for r in session.execute(
-                select(Listing).where(
-                    Listing.dealer_id == dealer_id,
-                    Listing.status == "active",
-                )
-            ).scalars()
-            if r.id not in gia_accoppiati_as
-        ]
+    # Lo spazio di ricerca e' TUTTA la passata, non la singola coppia
+    # (geo_code, dealer_id). La chiave primaria di SpoticarDealerMap e' la
+    # coppia, e deduci_mappa_concessionari promuove ogni coppia sopra soglia
+    # senza regola "un solo geo per venditore": piu' codici geografici
+    # Spoticar possono quindi mappare legittimamente sullo stesso venditore
+    # AutoScout24 -- e' la forma normale di una rete (piu' punti vendita
+    # della stessa ragione sociale), non un caso limite. Calcolando la
+    # compatibilita' dentro il ciclo sulle coppie, un'auto AutoScout24
+    # contesa fra due annunci Spoticar di due geo diversi ma dello stesso
+    # venditore sembrerebbe unica a entrambe le iterazioni e finirebbe
+    # accoppiata alla prima capitata: la scelta dipenderebbe dall'ordine di
+    # iterazione, cioe' proprio il falso positivo che la regola "uno e uno
+    # soltanto" esiste per impedire.
+    geo_codes = sorted({g for g, _ in coppie})
+    dealer_ids = sorted({d for _, d in coppie})
+    dealer_per_geo: dict[str, list[int]] = defaultdict(list)
+    for g, d in coppie:
+        dealer_per_geo[g].append(d)
 
-        # La compatibilita' si calcola tutta in anticipo, non si aggiorna
-        # via via che si accoppia dentro il ciclo: se lo si facesse in corsa,
-        # l'esito dipenderebbe dall'ordine di iterazione. Un'auto
-        # AutoScout24 davvero ambigua fra due annunci Spoticar (ciascuno con
-        # un solo candidato dal proprio lato) finirebbe accoppiata al primo
-        # capitato invece di restare sospesa -- ed e' esattamente il tipo di
-        # falso positivo che il criterio allentato non deve produrre.
-        compatibili_per_sp: dict[str, list[Listing]] = {}
-        compatibili_per_as: dict[str, list[SpoticarListing]] = defaultdict(list)
-        for sp in candidati_sp:
-            if sp.first_registration is None or sp.mileage_km is None:
-                continue
-            compatibili = [
-                a for a in candidati_as
-                if a.first_registration == sp.first_registration
-                and a.mileage_km is not None
-                and abs(a.mileage_km - sp.mileage_km) <= tolleranza_km
-                and normalizza(a.brand) == normalizza(sp.brand)
-            ]
-            compatibili_per_sp[sp.ref] = compatibili
-            for a in compatibili:
-                compatibili_per_as[a.id].append(sp)
-
-        for sp in candidati_sp:
-            compatibili = compatibili_per_sp.get(sp.ref, [])
-            # Uno e uno soltanto dal lato Spoticar: altrimenti e' ambiguo.
-            if len(compatibili) != 1:
-                continue
-            scelto = compatibili[0]
-            # ...e simmetricamente uno e uno soltanto dal lato AutoScout24:
-            # l'auto scelta non deve essere il candidato anche di un altro
-            # annuncio Spoticar rimasto in lista.
-            if len(compatibili_per_as[scelto.id]) != 1:
-                continue
-            session.add(
-                SpoticarMatch(
-                    spoticar_ref=sp.ref, listing_id=scelto.id,
-                    method="stretta", confidence=CONFIDENZA_STRETTA,
-                    first_matched_at=ora, last_confirmed_at=ora,
-                )
+    candidati_sp = [
+        r for r in session.execute(
+            select(SpoticarListing)
+            .where(
+                SpoticarListing.dealer_geo_code.in_(geo_codes),
+                SpoticarListing.status == "active",
             )
-            gia_accoppiati_sp.add(sp.ref)
-            gia_accoppiati_as.add(scelto.id)
+            .order_by(SpoticarListing.ref)
+        ).scalars()
+        if r.ref not in gia_accoppiati_sp
+    ]
+    candidati_as = [
+        r for r in session.execute(
+            select(Listing)
+            .where(Listing.dealer_id.in_(dealer_ids), Listing.status == "active")
+            .order_by(Listing.id)
+        ).scalars()
+        if r.id not in gia_accoppiati_as
+    ]
+
+    # Le auto AutoScout24 si raggruppano su (venditore, immatricolazione,
+    # marca normalizzata): senza questo indice il confronto sarebbe di tutti
+    # contro tutti, e su una rete mappata per intero sono ~16.000 annunci per
+    # lato, cioe' centinaia di milioni di confronti a giro.
+    as_per_chiave: dict[tuple[int, dt.date, str], list[Listing]] = defaultdict(list)
+    for a in candidati_as:
+        if a.dealer_id is None or a.first_registration is None or a.mileage_km is None:
+            continue
+        as_per_chiave[(a.dealer_id, a.first_registration, normalizza(a.brand))].append(a)
+
+    # La compatibilita' si calcola tutta in anticipo, non si aggiorna via via
+    # che si accoppia: se lo si facesse in corsa, l'esito dipenderebbe
+    # dall'ordine di iterazione. Un'auto AutoScout24 davvero ambigua fra due
+    # annunci Spoticar (ciascuno con un solo candidato dal proprio lato)
+    # finirebbe accoppiata al primo capitato invece di restare sospesa -- ed
+    # e' esattamente il tipo di falso positivo che il criterio allentato non
+    # deve produrre.
+    compatibili_per_sp: dict[str, list[Listing]] = {}
+    compatibili_per_as: dict[str, list[SpoticarListing]] = defaultdict(list)
+    for sp in candidati_sp:
+        if sp.first_registration is None or sp.mileage_km is None:
+            continue
+        marca = normalizza(sp.brand)
+        compatibili: list[Listing] = []
+        # Un annuncio ha un solo dealer_id, e la chiave primaria della mappa
+        # impedisce che lo stesso venditore compaia due volte sotto lo stesso
+        # geo: nessun annuncio puo' quindi finire due volte in questa lista.
+        for dealer_id in dealer_per_geo.get(sp.dealer_geo_code, ()):
+            for a in as_per_chiave.get((dealer_id, sp.first_registration, marca), ()):
+                if abs(a.mileage_km - sp.mileage_km) <= tolleranza_km:
+                    compatibili.append(a)
+        compatibili_per_sp[sp.ref] = compatibili
+        for a in compatibili:
+            compatibili_per_as[a.id].append(sp)
+
+    nuovi = 0
+    for sp in candidati_sp:
+        compatibili = compatibili_per_sp.get(sp.ref, [])
+        # Uno e uno soltanto dal lato Spoticar: altrimenti e' ambiguo.
+        if len(compatibili) != 1:
+            continue
+        scelto = compatibili[0]
+        # ...e simmetricamente uno e uno soltanto dal lato AutoScout24:
+        # l'auto scelta non deve essere il candidato anche di un altro
+        # annuncio Spoticar rimasto in lista.
+        if len(compatibili_per_as[scelto.id]) != 1:
+            continue
+        # Difensivo: il filtro sui candidati dovrebbe gia' escludere chi e'
+        # gia' accoppiato, quindi qui non dovrebbe esserci niente da rompere.
+        # Ma l'invariante "al massimo un accoppiamento attivo per ref e per
+        # listing_id" deve valere qualunque sia la passata che scrive, non
+        # solo finche' il filtro a monte resta com'e' oggi.
+        _rompi_contraddizioni(
+            attivi_per_ref, attivi_per_listing,
+            spoticar_ref=sp.ref, listing_id=scelto.id, ora=ora,
+        )
+        esistente = esistenti.get((sp.ref, scelto.id))
+        if esistente is not None:
+            # Coppia gia' vista e poi rotta, che ora torna a essere l'unica
+            # compatibile: si riattiva la riga esistente. `method` diventa
+            # "stretta" perche' e' questo il criterio che la sostiene adesso
+            # -- se la reggesse ancora la chiave esatta, passata_larga (che
+            # gira prima) l'avrebbe gia' riattivata e questo ref non sarebbe
+            # nemmeno fra i candidati. `first_matched_at` non si tocca: e' la
+            # prima volta che la coppia e' stata vista, non l'ultima.
+            esistente.broken_at = None
+            esistente.last_confirmed_at = ora
+            esistente.method = "stretta"
+            esistente.confidence = CONFIDENZA_STRETTA
+            _registra_attivo(attivi_per_ref, attivi_per_listing, esistente)
+        else:
+            nuovo = SpoticarMatch(
+                spoticar_ref=sp.ref, listing_id=scelto.id,
+                method="stretta", confidence=CONFIDENZA_STRETTA,
+                first_matched_at=ora, last_confirmed_at=ora,
+            )
+            session.add(nuovo)
+            _registra_attivo(attivi_per_ref, attivi_per_listing, nuovo)
+            # Contato solo qui: come in passata_larga, il valore restituito
+            # sono le righe *nuove*, non le riattivazioni.
             nuovi += 1
+        gia_accoppiati_sp.add(sp.ref)
+        gia_accoppiati_as.add(scelto.id)
 
     # Stesso motivo di passata_larga: senza flush, chi chiama subito dopo
     # nella stessa sessione (senza un commit in mezzo) non vedrebbe i nuovi

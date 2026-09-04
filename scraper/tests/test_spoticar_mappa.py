@@ -257,3 +257,103 @@ def test_la_passata_stretta_non_riaccoppia_cio_che_e_gia_accoppiato(db_session):
     assert db_session.query(SpoticarMatch).filter_by(
         spoticar_ref="sp0", listing_id="as0"
     ).count() == 1
+
+
+def _mappa_diretta(session, geo_code, dealer_id):
+    """Una riga di mappa confermata, scritta a mano.
+
+    Serve a costruire la forma "piu' geo sullo stesso venditore" senza dover
+    prima fabbricare tre accoppiamenti per ciascun geo: la mappa e' un dato in
+    ingresso della passata stretta, e qui e' quello che si vuole controllare.
+    """
+    session.add(
+        SpoticarDealerMap(
+            geo_code=geo_code, dealer_id=dealer_id,
+            match_count=3, confirmed=True, derived_at=ORA,
+        )
+    )
+
+
+def test_la_stretta_e_ambigua_fra_due_geo_dello_stesso_venditore(db_session):
+    # La forma normale di una rete: due punti vendita Spoticar con codice
+    # geografico diverso che su AutoScout24 pubblicano sotto la stessa ragione
+    # sociale, cioe' lo stesso dealer_id. La chiave primaria di
+    # SpoticarDealerMap e' (geo_code, dealer_id) e deduci_mappa_concessionari
+    # non impone "un solo geo per venditore", quindi questa e' una mappa
+    # legittima, non un caso limite.
+    #
+    # Un'unica auto AutoScout24 di quel venditore e' compatibile con un
+    # annuncio in ciascuno dei due geo. Calcolando la compatibilita' dentro il
+    # ciclo sulle coppie della mappa, ogni iterazione vede un solo candidato
+    # per lato e accoppia: quale dei due vince dipende solo dall'ordine di
+    # iterazione. Deve restare sospesa.
+    db_session.add(Dealer(id=13456158, company_name="Rete Unica", synced_at=ORA))
+    for geo in ("0000111111", "0000222222"):
+        db_session.add(
+            SpoticarDealer(
+                geo_code=geo, name="Rete Unica", url=f"/c/{geo}",
+                first_seen_at=ORA, last_seen_at=ORA, active=True,
+            )
+        )
+        _mappa_diretta(db_session, geo, 13456158)
+    db_session.add(
+        Listing(
+            id="as-conteso", brand="Jeep", model="Avenger", dealer_id=13456158,
+            first_registration=dt.date(2024, 12, 1), mileage_km=10000, price=19000,
+            url="https://autoscout24.it/as-conteso",
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+            status="active", detail_scraped=True,
+        )
+    )
+    for ref, geo, km in (("sp-uno", "0000111111", 9900), ("sp-due", "0000222222", 10100)):
+        db_session.add(
+            SpoticarListing(
+                ref=ref, url=f"/x/{ref}", brand="Jeep", model="Avenger",
+                dealer_geo_code=geo,
+                first_registration=dt.date(2024, 12, 1), mileage_km=km, price=19000,
+                first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+                status="active", detail_scraped=False,
+            )
+        )
+    db_session.commit()
+
+    assert passata_stretta(db_session, tolleranza_km=500, ora=ORA) == 0
+    assert db_session.query(SpoticarMatch).count() == 0
+
+
+def test_un_accoppiamento_rotto_non_conta_e_non_blocca(db_session):
+    # Con la rottura degli accoppiamenti contraddittori, `broken_at` viene
+    # finalmente scritto: la sua gestione smette di essere teorica. Una riga
+    # rotta non deve contare nella mappa, non deve tenere occupato nessuno dei
+    # due lati, e -- per via del vincolo di unicita' sulla coppia -- se torna
+    # a essere l'unica compatibile va riattivata, non riscritta.
+    _prepara(db_session)
+    for n in range(3):
+        _coppia(db_session, n, km_as24=1000 + n, km_sp=1000 + n)
+    _coppia(db_session, 9, km_as24=20000, km_sp=20300, accoppia=False)
+    db_session.add(
+        SpoticarMatch(
+            spoticar_ref="sp9", listing_id="as9", method="stretta", confidence=0.7,
+            first_matched_at=ORA - dt.timedelta(days=5),
+            last_confirmed_at=ORA - dt.timedelta(days=5),
+            broken_at=ORA - dt.timedelta(days=1),
+        )
+    )
+    db_session.commit()
+
+    # Quattro righe a database, ma una e' rotta: la mappa ne conta tre.
+    assert deduci_mappa_concessionari(db_session, soglia=4, ora=ORA) == 0
+    assert deduci_mappa_concessionari(db_session, soglia=3, ora=ORA) == 1
+    db_session.commit()
+
+    # sp9/as9 tornano candidati: la riga rotta non li tiene occupati.
+    passata_stretta(db_session, tolleranza_km=500, ora=ORA)
+    db_session.commit()
+
+    righe = db_session.query(SpoticarMatch).filter_by(
+        spoticar_ref="sp9", listing_id="as9"
+    ).all()
+    assert len(righe) == 1, "la coppia rotta e' stata riscritta invece che riattivata"
+    assert righe[0].broken_at is None
+    assert righe[0].last_confirmed_at == ORA
+    assert righe[0].first_matched_at == ORA - dt.timedelta(days=5)
