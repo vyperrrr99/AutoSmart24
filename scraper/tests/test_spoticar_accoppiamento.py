@@ -1,7 +1,7 @@
 import datetime as dt
 
 from autosmart24.db.models import Listing, SpoticarListing, SpoticarMatch
-from autosmart24.spoticar.accoppiamento import normalizza, passata_larga
+from autosmart24.spoticar.accoppiamento import CONFIDENZA_LARGA, normalizza, passata_larga
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
 
@@ -33,6 +33,20 @@ def test_normalizza_toglie_accenti_maiuscole_e_punteggiatura():
     assert normalizza("DS 3 Crossback") == "ds 3 crossback"
     assert normalizza("  Range   Rover  ") == "range rover"
     assert normalizza(None) == ""
+
+
+def test_normalizza_unifica_solo_maiuscole_accenti_e_spazi():
+    # La garanzia vera della funzione: stessa parola scritta con accenti,
+    # maiuscole o spazi ripetuti diversi diventa la stessa chiave.
+    assert normalizza("Citroën C3") == normalizza("CITROEN  c3")
+
+
+def test_normalizza_non_unifica_grafie_diverse():
+    # "DS 3" e "DS3" non sono una differenza di formattazione ma due
+    # tassonomie diverse fra i siti (vedi il commento sopra normalizza()):
+    # allargare la regex per collassarle produrrebbe falsi positivi altrove
+    # (es. "200" contro "classe-a") senza risolvere il caso vero.
+    assert normalizza("DS 3") != normalizza("DS3")
 
 
 def test_accoppia_su_marca_modello_data_e_km(db_session):
@@ -92,3 +106,30 @@ def test_gli_annunci_non_attivi_non_si_accoppiano(db_session):
     db_session.commit()
 
     assert passata_larga(db_session, ora=ORA) == 0
+
+def test_una_coppia_gia_stretta_viene_promossa_a_larga(db_session):
+    # Se la passata stretta (task 10) ha gia' accoppiato la coppia con una
+    # tolleranza sul km, e un giro successivo porta i due km in accordo
+    # esatto, qui non deve nascere una seconda riga per la stessa coppia:
+    # quella esistente va promossa a "larga", non duplicata.
+    _as24(db_session, "aaa", "Citroen", "C3", dt.date(2025, 5, 1), 2865)
+    _spoticar(db_session, "111", "Citroen", "C3", dt.date(2025, 5, 1), 2865)
+    prima = ORA - dt.timedelta(days=3)
+    db_session.add(
+        SpoticarMatch(
+            spoticar_ref="111", listing_id="aaa",
+            method="stretta", confidence=0.6,
+            first_matched_at=prima, last_confirmed_at=prima,
+        )
+    )
+    db_session.commit()
+
+    assert passata_larga(db_session, ora=ORA) == 0
+    righe = db_session.query(SpoticarMatch).all()
+    assert len(righe) == 1
+    m = righe[0]
+    assert m.method == "larga"
+    assert m.confidence == CONFIDENZA_LARGA
+    assert m.first_matched_at == prima
+    assert m.last_confirmed_at == ORA
+

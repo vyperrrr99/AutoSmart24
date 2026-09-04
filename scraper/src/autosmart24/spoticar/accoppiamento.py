@@ -18,16 +18,31 @@ CONFIDENZA_LARGA = 0.9
 
 
 def normalizza(testo: str | None) -> str:
-    """Minuscolo, senza accenti, senza punteggiatura, spazi compressi.
+    """Minuscolo, senza accenti, senza punteggiatura, spazi ridotti a uno solo.
 
-    Serve perche' i due siti scrivono lo stesso modello in modi diversi:
-    "Citroën C3" contro "Citroen C3", "DS 3 Crossback" contro "DS3 Crossback".
+    La garanzia e' solo questa: "Citroën" e "CITROEN" diventano la stessa
+    stringa. La funzione non inserisce ne' toglie separatori, quindi non
+    unifica una grafia spaziata da una attaccata: "DS 3" e "DS3" restano
+    diversi apposta -- vedi il commento sotto.
     """
     if not testo:
         return ""
     piatto = unicodedata.normalize("NFKD", testo)
     piatto = "".join(c for c in piatto if not unicodedata.combining(c))
     return " ".join(_NON_ALFANUM.sub(" ", piatto.lower()).split())
+
+
+# Misurato sui dati reali, non ipotizzato: i marchi Stellantis (Fiat,
+# Peugeot, Citroen, Jeep, Opel -- circa 10.500 delle 16.198 auto Spoticar)
+# nominano i modelli allo stesso modo sui due siti, percio' la passata larga
+# funziona per il grosso del parco senza bisogno di altro. I marchi con
+# tassonomie divergenti non passeranno mai da qui, e allargare la regex non
+# li salverebbe: AutoScout24 chiama una Mercedes "200"/"220"/"250" dove
+# Spoticar scrive "classe-a"/"cla"/"glb"/"glc", e DS e' incoerente perfino al
+# suo interno ("ds-3", "ds7", "ds-ndeg4"). Nessuna normalizzazione di
+# punteggiatura o spazi collega "220" a "classe-a". Recuperare questi casi e'
+# compito della passata stretta dentro un concessionario gia' mappato, non
+# di questa funzione.
 
 
 def _chiave(brand, model, first_registration, mileage_km):
@@ -71,11 +86,15 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
         if k:
             per_chiave_sp[k].append(riga.ref)
 
+    # Indicizzato su tutti i method, non solo "larga": la passata stretta
+    # (task 10) puo' aver gia' accoppiato la stessa coppia con una tolleranza
+    # sul km. Filtrare qui su method=="larga" farebbe nascere una seconda riga
+    # per la stessa coppia non appena i due km tornassero in accordo esatto --
+    # SpoticarMatch non ha un vincolo di unicita' su (spoticar_ref,
+    # listing_id) che lo impedirebbe a livello di database.
     esistenti = {
         (m.spoticar_ref, m.listing_id): m
-        for m in session.execute(
-            select(SpoticarMatch).where(SpoticarMatch.method == "larga")
-        ).scalars()
+        for m in session.execute(select(SpoticarMatch)).scalars()
     }
 
     nuovi = 0
@@ -89,6 +108,12 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
         if esistente is not None:
             esistente.last_confirmed_at = ora
             esistente.broken_at = None
+            if esistente.method == "stretta":
+                # Una chiave esatta e' un'evidenza piu' forte di una
+                # tolleranza sul km: la coppia sale di metodo invece di
+                # restare marcata come stretta, e non genera una riga in piu'.
+                esistente.method = "larga"
+                esistente.confidence = CONFIDENZA_LARGA
             continue
         session.add(
             SpoticarMatch(
