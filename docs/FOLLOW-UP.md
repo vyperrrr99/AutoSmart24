@@ -100,6 +100,27 @@ arricchiti" marcati venduti via redirect alla pagina di lista invece che
 all'arretrato Fiat pre-correzione e il follow-up si chiude. Se cresce, serve
 un criterio strutturale invece della pulizia una tantum.
 
+### Righe duplicate in `price_history`
+
+Aperto il 04/09/2026, misurato: **7.031 righe su 583.865 (1,2%)** ripetono il
+prezzo della riga precedente per lo stesso annuncio. Lo scarto medio fra la
+riga e il suo doppione e' di **5,1 minuti**, mai oltre un'ora: e' lo stesso
+giro che registra la variazione due volte, una volta dal percorso della lista
+e una da quello del dettaglio (`run_manager.py`, i punti attorno alle righe
+380 e 178).
+
+Esempio: Alfa Romeo Tonale 2023-01, 21.609 km — 25.990 il 27/07, poi 23.990
+scritto due volte l'08/08, poi 24.990 scritto due volte il 30/08.
+
+**Conseguenza**: la sequenza dei prezzi resta corretta, ma qualunque conteggio
+di "quante volte ha cambiato prezzo" e' gonfiato dell'1,2%, e compaiono
+variazioni con delta zero che non sono mai avvenute. Da segnalare alla BI se
+usa quel conteggio.
+
+**Correzione**: scrivere la riga solo se il prezzo differisce dall'ultimo
+registrato per quell'annuncio, non solo da `row.price` in memoria. Le righe
+gia' scritte si ripuliscono con una query una tantum.
+
 ---
 
 ## Chiusi
