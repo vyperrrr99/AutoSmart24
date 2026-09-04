@@ -25,6 +25,15 @@ _CONTEGGIO = re.compile(r'"count":(\d+)')
 _FACCETTA = re.compile(
     r'option-label">\s*([^<]{2,60}?)\s*</span>\s*<span class="option-new-count">\((\d+)\)'
 )
+# Il sito dichiara da solo quali faccette sono marche: l'input del filtro
+# porta name="brand" (le altre portano name="model" o name="generation").
+# Sul fixture globale reale sono 49 contro 320 modelli. Si taglia l'HTML sui
+# confini fra un name="brand" e il successivo e si prende la prima etichetta
+# di ogni pezzo, invece di un'unica regex con un `.*?` in mezzo: su un
+# documento da 816KB quel `.*?` e' backtracking gratuito, e qui non serve.
+_MARCATORE_MARCA = 'name="brand"'
+_ETICHETTA = re.compile(r'option-label">\s*([^<]{2,60}?)\s*</span>')
+
 _MESE_ANNO = re.compile(r"^(\d{2})-(\d{4})$")
 _SOLO_CIFRE = re.compile(r"\d+")
 
@@ -149,18 +158,60 @@ def estrai_marche(html: str) -> dict[str, int]:
     return marche
 
 
+def estrai_marche_dichiarate(html: str) -> list[str]:
+    """Le sole faccette che il sito dichiara come marca, in ordine di pagina.
+
+    `estrai_marche` restituisce tutte le faccette insieme, marche e modelli:
+    filtrarle con `isupper()` non separa i due gruppi, perche' anche i modelli
+    sono in maiuscolo. Sul fixture globale quel filtro lascia passare 387
+    etichette fra cui "DS 3", "DS 7 CROSSBACK", "AUTOMATICO", "SUV" e
+    "PRIMA RATA A DICEMBRE 2026" -- e le prime due fanno diventare "DS 3"
+    la *marca* di ogni DS 3, con il modello vuoto. Qui si usa invece il
+    marcatore che il sito stesso mette nel filtro, quindi il gruppo e' esatto
+    e non dedotto.
+    """
+    marche: list[str] = []
+    for pezzo in html.split(_MARCATORE_MARCA)[1:]:
+        m = _ETICHETTA.search(pezzo)
+        if not m:
+            continue
+        etichetta = m.group(1)
+        if etichetta not in marche:
+            marche.append(etichetta)
+    return marche
+
+
 def separa_marca_modello(titolo: str, marche: Iterable[str]) -> tuple[str, str]:
     """Divide "Alfa Romeo Giulia" in ("Alfa Romeo", "Giulia").
 
     La scheda di lista non separa marca e modello. Si confronta con l'elenco
     delle marche noto dalle faccette, prendendo il prefisso piu' lungo: senza
     quella regola "Land Rover Range Rover Velar" darebbe marca "Land".
+
+    Il prefisso vince sempre sull'uguaglianza, e non solo a parita' di
+    lunghezza: l'uguaglianza divide male ogni titolo che coincide con
+    un'etichetta, e finche' l'elenco puo' contenere anche etichette di
+    modello ("DS 3", "DS 7 CROSSBACK") quel ramo trasforma un modello in una
+    marca e lascia il modello vuoto. Cercando prima tutti i prefissi e
+    ricadendo sull'uguaglianza solo se nessuno ha funzionato, "DS 3 Crossback"
+    si divide in ("DS", "3 Crossback") anche se "DS 3" e' in elenco.
+
+    Se nessuna marca fa da prefisso si restituisce il titolo intero come
+    marca e il modello vuoto: dividere sul primo spazio sarebbe una
+    supposizione ("Alfa Romeo Giulia" darebbe marca "Alfa"), e una marca
+    sbagliata produce accoppiamenti sbagliati. Chi chiama deve pero'
+    accorgersene -- vedi aggiorna_annunci in run_manager.py.
     """
     normalizzato = titolo.strip()
-    candidati = sorted(marche, key=len, reverse=True)
-    for marca in candidati:
-        if normalizzato.lower().startswith(marca.lower() + " "):
-            return normalizzato[: len(marca)], normalizzato[len(marca) :].strip()
-        if normalizzato.lower() == marca.lower():
+    minuscolo = normalizzato.lower()
+    migliore: str | None = None
+    for marca in marche:
+        if minuscolo.startswith(marca.lower() + " "):
+            if migliore is None or len(marca) > len(migliore):
+                migliore = marca
+    if migliore is not None:
+        return normalizzato[: len(migliore)], normalizzato[len(migliore) :].strip()
+    for marca in marche:
+        if minuscolo == marca.lower():
             return normalizzato, ""
     return normalizzato, ""

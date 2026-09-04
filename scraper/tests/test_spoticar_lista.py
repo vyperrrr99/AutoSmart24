@@ -5,6 +5,7 @@ from autosmart24.spoticar.lista import (
     SchedaLista,
     estrai_conteggio,
     estrai_marche,
+    estrai_marche_dichiarate,
     estrai_schede,
     separa_marca_modello,
 )
@@ -14,6 +15,10 @@ FIXTURES = Path(__file__).parent / "fixtures" / "spoticar"
 
 def _lista() -> str:
     return (FIXTURES / "lista_globale.html").read_text(encoding="utf-8")
+
+
+def _concessionario() -> str:
+    return (FIXTURES / "lista_concessionario.html").read_text(encoding="utf-8")
 
 
 def test_estrae_dodici_schede_per_pagina():
@@ -95,3 +100,58 @@ def test_etichetta_duplicata_tiene_il_conteggio_maggiore():
     marche = estrai_marche(_lista())
     assert marche["2008"] == 802
     assert marche["MINI"] == 57
+
+
+def test_le_faccette_marca_sono_quelle_dichiarate_dal_sito():
+    # Il gruppo delle marche si riconosce dal name="brand" dell'input, non
+    # dall'etichetta in maiuscolo: sul fixture globale reale il filtro
+    # `isupper()` lascia passare 387 etichette (49 marche + 320 modelli + le
+    # faccette di servizio), fra cui "AUTOMATICO", "SUV" e "PRIMA RATA A
+    # DICEMBRE 2026".
+    marche = estrai_marche_dichiarate(_lista())
+    assert len(marche) == 49
+    assert "CITROËN" in marche
+    assert "DS" in marche
+    for intruso in ("DS 3", "DS 7 CROSSBACK", "AUTOMATICO", "SUV", "2008",
+                    "PRIMA RATA A DICEMBRE 2026", "LYNK CO 01"):
+        assert intruso not in marche, intruso
+
+
+def test_la_pagina_di_un_concessionario_dichiara_molte_meno_marche():
+    # La misura che rende sbagliato prendere l'elenco dalla prima pagina di
+    # concessionario del giro: quel concessionario dichiara solo le marche che
+    # tiene in stock, e ogni altra marca resterebbe senza separazione.
+    assert len(estrai_marche_dichiarate(_concessionario())) < len(
+        estrai_marche_dichiarate(_lista())
+    )
+
+
+def test_separa_marca_modello_col_prefisso_batte_luguaglianza():
+    # Il ramo dell'uguaglianza veniva provato marca per marca, quindi la prima
+    # etichetta piu' lunga che coincideva col titolo vinceva prima che
+    # qualunque prefisso fosse stato provato: "DS 3 Crossback" diventava tutto
+    # quanto la marca, con il modello vuoto. Cercando prima tutti i prefissi
+    # su tutto l'elenco, il modello non si perde.
+    #
+    # Che in elenco ci finiscano etichette di modello e' il difetto a monte, e
+    # lo chiude estrai_marche_dichiarate (vedi il test sulle faccette reali,
+    # dove la stessa auto si divide in "DS" + "3 Crossback"). Qui si copre la
+    # ricaduta: l'ordine dei due rami non deve costare il modello nemmeno se
+    # l'elenco e' sporco.
+    marche = ["DS", "DS 3", "DS 3 CROSSBACK"]
+    assert separa_marca_modello("DS 3 Crossback", marche) == ("DS 3", "Crossback")
+
+
+def test_separa_marca_modello_sulle_faccette_reali():
+    marche = estrai_marche_dichiarate(_lista())
+    assert separa_marca_modello("DS 3 Crossback", marche) == ("DS", "3 Crossback")
+    assert separa_marca_modello("DS 7 Crossback", marche) == ("DS", "7 Crossback")
+    assert separa_marca_modello("Citroën C3 Aircross", marche) == (
+        "Citroën", "C3 Aircross",
+    )
+    assert separa_marca_modello("Land Rover Range Rover Velar", marche) == (
+        "Land Rover", "Range Rover Velar",
+    )
+    # Sul sito la marca e' scritta "LYNC CO" (refuso loro), quindi nessun
+    # prefisso combacia: il titolo resta intero e non si indovina uno split.
+    assert separa_marca_modello("Lynk Co 01", marche) == ("Lynk Co 01", "")
