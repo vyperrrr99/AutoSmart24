@@ -97,3 +97,20 @@ def test_il_nome_perde_il_suffisso_a_citta_solo_se_combacia():
     html = _pagina("GUADAGNI S.P.A. a AGRIGENTO", None)
     c = estrai_concessionario(html, "/concessionari/agrigento-0000000005")
     assert c.name == "GUADAGNI S.P.A. a AGRIGENTO"
+
+
+def test_un_blocco_drupal_che_non_e_un_oggetto_non_fa_esplodere_lestrazione():
+    # json.loads accetta qualunque valore JSON, non solo un oggetto: se quel
+    # blocco si riduce a una lista, il `.get` successivo alzerebbe
+    # AttributeError. Nel ciclo sui 690 concessionari quell'eccezione non e'
+    # fra quelle intercettate, quindi fermerebbe il giro della rete.
+    html = (
+        '<html><head><title>ROSSI AUTO a MILANO | SPOTICAR</title></head>'
+        '<body><span class="zip-code">20100</span><span>MILANO</span>'
+        '<script data-drupal-selector="drupal-settings-json" '
+        'type="application/json">[1, 2, 3]</script></body></html>'
+    )
+    c = estrai_concessionario(html, "/concessionari/milano-0000114856")
+    assert c.geo_code == "0000114856"
+    assert c.name == "ROSSI AUTO"
+    assert c.latitude is None and c.longitude is None

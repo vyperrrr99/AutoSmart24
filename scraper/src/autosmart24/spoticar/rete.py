@@ -89,6 +89,14 @@ def estrai_concessionario(html: str, url: str) -> Concessionario:
             d = json.loads(m.group(1))
         except ValueError:
             d = {}
+        # Stessa guardia del gemello in dettaglio.py: `json.loads` restituisce
+        # qualunque valore JSON valido, non necessariamente un oggetto. Un
+        # blocco Drupal che si riduca a una lista farebbe alzare AttributeError
+        # al `.get` qui sotto, e nel ciclo sui 690 concessionari
+        # quell'eccezione non e' fra quelle intercettate: fermerebbe il giro
+        # della rete.
+        if not isinstance(d, dict):
+            d = {}
         # Nel Drupal settings le coordinate sono x = longitudine e
         # y = latitudine, cioe' l'ordine opposto a quello che si scrive di
         # solito. Verificato sul fixture reale (Sesto San Giovanni, MI):
