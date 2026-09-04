@@ -65,7 +65,7 @@ def upgrade() -> None:
     op.create_index("ix_spoticar_listings_status", "spoticar_listings", ["status"])
     op.create_index("ix_spoticar_listings_mileage_km", "spoticar_listings", ["mileage_km"])
     op.create_index(
-        "ix_spoticar_listings_dealer", "spoticar_listings", ["dealer_geo_code"]
+        "ix_spoticar_listings_dealer_geo_code", "spoticar_listings", ["dealer_geo_code"]
     )
     # L'indice che regge la passata larga dell'accoppiamento: senza, ogni giro
     # farebbe una scansione completa di 16.000 righe per ognuna delle 289.000
@@ -96,8 +96,8 @@ def upgrade() -> None:
         sa.Column("last_confirmed_at", sa.DateTime(), nullable=False),
         sa.Column("broken_at", sa.DateTime(), nullable=True),
     )
-    op.create_index("ix_spoticar_matches_ref", "spoticar_matches", ["spoticar_ref"])
-    op.create_index("ix_spoticar_matches_listing", "spoticar_matches", ["listing_id"])
+    op.create_index("ix_spoticar_matches_spoticar_ref", "spoticar_matches", ["spoticar_ref"])
+    op.create_index("ix_spoticar_matches_listing_id", "spoticar_matches", ["listing_id"])
 
     op.create_table(
         "spoticar_dealer_map",
