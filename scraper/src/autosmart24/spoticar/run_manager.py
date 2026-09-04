@@ -3,10 +3,13 @@ from __future__ import annotations
 import datetime as dt
 from typing import Iterable
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import SpoticarListing, SpoticarPriceHistory
+from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
+from autosmart24.spoticar.client import BASE_URL
 from autosmart24.spoticar.dettaglio import SchedaDettaglio
 from autosmart24.spoticar.lista import SchedaLista, separa_marca_modello
 
@@ -213,3 +216,67 @@ def applica_dettaglio(
     if dettaglio.dealer_geo_code:
         riga.dealer_geo_code = dettaglio.dealer_geo_code
     riga.detail_scraped = True
+
+
+def candidati_spariti(
+    session: Session, geo_code: str, ref_visti: set[str]
+) -> list[str]:
+    """Gli annunci attivi di quel concessionario che il giro non ha visto.
+
+    Sono *candidati*, non spariti: l'assenza da una lista non e' una prova.
+    Su AutoScout24 questa distinzione e' costata 139 falsi positivi in un
+    giorno solo, tutti annunci ancora vivi sul sito.
+    """
+    filtri = [
+        SpoticarListing.dealer_geo_code == geo_code,
+        SpoticarListing.status == "active",
+    ]
+    # Il filtro si aggiunge solo se c'e' qualcosa da escludere: `not_in` su un
+    # insieme vuoto e' valido ma inutile, e passare `True` a `where()` non e'
+    # accettato da SQLAlchemy 2.0.
+    if ref_visti:
+        filtri.append(SpoticarListing.ref.not_in(ref_visti))
+    return list(session.execute(select(SpoticarListing.ref).where(*filtri)).scalars())
+
+
+def conferma_sparizione(client: RateLimitedClient, url: str, ref: str) -> bool:
+    """Rilegge la scheda e dice se e' davvero sparita.
+
+    Solo un 404/410 e' una prova. Un redirect non lo e' mai, nemmeno quando
+    la destinazione non porta piu' la nostra referenza: puo' essere un
+    semplice cambio di indirizzo della stessa auto (la referenza e' ancora
+    nell'URL, non e' una sparizione), ma puo' anche essere un redirect verso
+    la lista generica del modello -- ed e' proprio questo il caso, non
+    quello opposto, che su AutoScout24 ha prodotto 373 vendite inventate:
+    la lista non porta alcuna referenza, quindi trattare "la referenza non
+    c'e' nella destinazione" come prova avrebbe marcato sparito ogni
+    annuncio soggetto a quel redirect, vivo o no. Un redirect qualunque
+    lascia quindi l'annuncio attivo, come un blocco: non e' prova ne' in un
+    senso ne' nell'altro, si ritenta al giro successivo.
+
+    `ref` resta in firma perche' fa parte dell'interfaccia (e di un
+    eventuale controllo di identita' futuro, se il sito iniziera' a
+    rispondere in modo piu' specifico): con le prove disponibili oggi non
+    serve a decidere nulla, dato che nessun redirect conferma la sparizione.
+    """
+    completo = url if url.startswith("http") else f"{BASE_URL}{url}"
+    try:
+        client.get(completo, follow_redirects=False)
+    except httpx.HTTPStatusError as exc:
+        return exc.response.status_code in (404, 410)
+    except BlockedError:
+        # Un blocco non e' una sparizione: si lascia l'annuncio attivo e si
+        # ritenta al giro successivo.
+        return False
+    # Se non e' scattata un'eccezione la risposta e' un 2xx (la scheda c'e'
+    # ancora) o un redirect (vedi sopra): in nessuno dei due casi e' prova.
+    return False
+
+
+def marca_sparito(session: Session, ref: str, *, ora: dt.datetime) -> None:
+    riga = session.get(SpoticarListing, ref)
+    if riga is None:
+        return
+    riga.status = "disappeared"
+    riga.disappeared_at = ora
+    riga.last_checked_at = ora
