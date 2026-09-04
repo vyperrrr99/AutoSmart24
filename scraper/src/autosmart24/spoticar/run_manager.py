@@ -49,8 +49,20 @@ COMMIT_OGNI = 50
 # La ricerca globale: e' da qui che si legge il pannello delle faccette.
 PERCORSO_RICERCA = "/trova-veicoli-usati"
 
+# Sotto questa soglia il pannello delle faccette si considera illeggibile.
+#
+# Misurato sul fixture globale reale del 04/09/2026: 49 marche dichiarate
+# (contro 320 modelli e 5 generazioni). Un 200 che ne porti molte meno non e'
+# un pannello piu' piccolo, e' un pannello rotto o parziale -- e accettarlo
+# sarebbe peggio di non averlo: aggiorna_annunci riscriverebbe con il titolo
+# intero marca e modello di ogni annuncio delle marche mancanti, cioe' la
+# stessa distruzione dell'archivio che il controllo sul pannello vuoto esiste
+# per impedire, raggiunta da un'altra porta. 30 lascia margine a una rete che
+# si restringe di parecchio senza accettare un elenco mutilato.
+MARCHE_MINIME = 30
 
-def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
+
+def _dettaglio_vuoto(dettaglio: SchedaDettaglio, *, geo_scrivibile: bool) -> bool:
     """Vero se la pagina non ha restituito nulla di riconoscibile.
 
     Guarda solo i campi che `applica_dettaglio` scrive davvero (non `ref`,
@@ -66,6 +78,16 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
     presente lo e' anche dealer_geo_code, che invece si scrive
     (vedi sotto) e resta nel controllo.
 
+    `geo_scrivibile` esiste perche' dealer_geo_code si scrive solo se il
+    codice esiste gia' in spoticar_dealers (chiave esterna). Un codice
+    sconosciuto e' quindi un campo che il percorso di scrittura scarta, e
+    accettarlo come prova riaprirebbe esattamente il buco descritto sopra,
+    solo piu' stretto ancora: una scheda il cui unico campo riconoscibile
+    fosse il codice di un punto vendita non ancora in rete verrebbe
+    dichiarata buona, non scriverebbe nulla, e uscirebbe dalla coda per
+    sempre con ogni campo veicolo vuoto. Il guardiano e il percorso di
+    scrittura devono guardare gli stessi campi, sempre.
+
     co2_emissions_g_km e' trattato a parte perche' 0 e' un valore legittimo
     per le elettriche: un controllo che si limitasse a `any(...)` sui
     valori tratterebbe quello zero come "assente" e scarterebbe una scheda
@@ -80,7 +102,7 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
         dettaglio.body_color,
         dettaglio.origin,
         dettaglio.equipment,
-        dettaglio.dealer_geo_code,
+        dettaglio.dealer_geo_code if geo_scrivibile else None,
     )
     return not any(altri_campi)
 
@@ -88,16 +110,27 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
 def _marche_del_giro(client: RateLimitedClient) -> list[str]:
     """L'elenco delle marche dichiarate dalla ricerca globale, una volta a giro.
 
-    Restituisce una lista vuota se la pagina non si e' potuta leggere: e' il
-    chiamante a decidere cosa farne, e la decisione non e' "proseguire come
-    se niente fosse" -- vedi esegui_giro.
+    Restituisce una lista vuota se la pagina non si e' potuta leggere O se il
+    pannello e' troppo corto per essere credibile (vedi MARCHE_MINIME): un
+    elenco mutilato fa piu' danno di un elenco assente, perche' passa i
+    controlli e poi riscrive marca e modello di tutte le marche che gli
+    mancano. E' il chiamante a decidere cosa farne, e la decisione non e'
+    "proseguire come se niente fosse" -- vedi esegui_giro.
     """
     try:
         risposta = client.get(f"{BASE_URL}{PERCORSO_RICERCA}")
     except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
         logger.warning("Spoticar: pannello delle faccette non raggiungibile")
         return []
-    return estrai_marche_dichiarate(risposta.text)
+    marche = estrai_marche_dichiarate(risposta.text)
+    if len(marche) < MARCHE_MINIME:
+        logger.warning(
+            "Spoticar: il pannello delle faccette dichiara %d marche, meno "
+            "delle %d minime: trattato come illeggibile",
+            len(marche), MARCHE_MINIME,
+        )
+        return []
+    return marche
 
 
 def _url_assoluto(url: str) -> str:
@@ -271,7 +304,23 @@ def applica_dettaglio(
 
     riga.last_checked_at = ora
 
-    if _dettaglio_vuoto(dettaglio):
+    # Si decide PRIMA del guardiano se il codice del concessionario e'
+    # scrivibile: e' il guardiano a doversi adeguare al percorso di
+    # scrittura, non il contrario.
+    geo_scrivibile = bool(dettaglio.dealer_geo_code) and _concessionario_noto(
+        session, dettaglio.dealer_geo_code
+    )
+    if dettaglio.dealer_geo_code and not geo_scrivibile:
+        # Non e' un guasto: la scheda puo' nominare un punto vendita comparso
+        # dopo l'ultimo giro della rete. Ma va detto, perche' se capita a
+        # tappeto vuol dire che il giro della rete non sta aggiornando nulla.
+        logger.warning(
+            "Spoticar: annuncio %s rimanda al concessionario %s, che non e' "
+            "in spoticar_dealers: codice non scritto",
+            ref, dettaglio.dealer_geo_code,
+        )
+
+    if _dettaglio_vuoto(dettaglio, geo_scrivibile=geo_scrivibile):
         return False
 
     riga.plate = dettaglio.plate or riga.plate
@@ -285,16 +334,12 @@ def applica_dettaglio(
     riga.origin = dettaglio.origin or riga.origin
     if dettaglio.equipment:
         riga.equipment = dettaglio.equipment
-    if dettaglio.dealer_geo_code and _concessionario_noto(
-        session, dettaglio.dealer_geo_code
-    ):
+    if geo_scrivibile:
         # Solo se il codice esiste davvero in spoticar_dealers. Su Postgres la
         # chiave esterna rifiuterebbe un codice sconosciuto e si porterebbe
         # dietro l'intero batch di dettagli; su SQLite le FK non sono
         # applicate, quindi nessun test potrebbe accorgersene -- il controllo
-        # deve stare qui, non nello schema. Un codice sconosciuto e' possibile:
-        # la scheda di dettaglio puo' nominare un punto vendita comparso dopo
-        # l'ultimo giro della rete.
+        # deve stare qui, non nello schema.
         riga.dealer_geo_code = dettaglio.dealer_geo_code
     riga.detail_scraped = True
     return True

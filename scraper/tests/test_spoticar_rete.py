@@ -2,6 +2,7 @@ from pathlib import Path
 
 from autosmart24.spoticar.rete import (
     Concessionario,
+    concessionari_dalla_sitemap,
     estrai_concessionario,
     estrai_url_concessionari,
     geo_code_da_url,
@@ -114,3 +115,32 @@ def test_un_blocco_drupal_che_non_e_un_oggetto_non_fa_esplodere_lestrazione():
     assert c.geo_code == "0000114856"
     assert c.name == "ROSSI AUTO"
     assert c.latitude is None and c.longitude is None
+
+
+def test_un_url_illeggibile_conta_come_fallimento():
+    # La disattivazione dei concessionari spariti dalla sitemap e' subordinata
+    # a "il giro della rete si e' concluso senza fallimenti". Un URL il cui
+    # codice non si estrae E' un fallimento: se il sito cambiasse il formato di
+    # quegli indirizzi, un elenco letto a meta' passerebbe per completo e ogni
+    # concessionario non riconosciuto verrebbe spento in silenzio.
+    coppie, illeggibili = concessionari_dalla_sitemap([
+        "https://www.spoticar.it/concessionari/sesto-san-giovanni-0000114856",
+        "https://www.spoticar.it/concessionari/formato-nuovo-senza-codice",
+        "https://www.spoticar.it/concessionari/voghera-0000111333-0",
+    ])
+
+    assert illeggibili == 1
+    assert [g for g, _ in coppie] == ["0000114856", "0000111333"]
+
+
+def test_due_url_con_lo_stesso_codice_si_visitano_una_volta_sola():
+    # Il suffisso "-0" di disambiguazione produce due indirizzi diversi per lo
+    # stesso codice. Visitarlo due volte nello stesso giro tenterebbe un
+    # secondo INSERT con la stessa chiave primaria.
+    coppie, illeggibili = concessionari_dalla_sitemap([
+        "https://www.spoticar.it/concessionari/voghera-0000111333",
+        "https://www.spoticar.it/concessionari/voghera-0000111333-0",
+    ])
+
+    assert illeggibili == 0
+    assert len(coppie) == 1

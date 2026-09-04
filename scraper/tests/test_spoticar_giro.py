@@ -6,7 +6,9 @@ import respx
 from autosmart24.db.models import SpoticarDealer, SpoticarListing
 from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
 from autosmart24.spoticar import run_manager
-from autosmart24.spoticar.run_manager import PERCORSO_RICERCA, esegui_giro
+from autosmart24.spoticar.run_manager import (
+    MARCHE_MINIME, PERCORSO_RICERCA, esegui_giro,
+)
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
 
@@ -29,29 +31,54 @@ PAGINA = """
 </body></html>
 """
 
-VUOTA = '<html><body><script>{"count":2}</script></body></html>'
-
-# Il pannello della ricerca globale, nella forma reale: il gruppo delle marche
-# si riconosce dal name="brand" dell'input, non dal fatto che l'etichetta sia
-# in maiuscolo (lo sono anche i modelli, e anche "AUTOMATICO" e "SUV").
-FACCETTE = """
+# Una scheda di una marca che il pannello mutilato NON dichiara: serve a
+# rendere visibile il danno se quel pannello viene accettato.
+PAGINA_GOLF = """
 <html><body>
-<label class="filter-option brand-container-filter">
-  <input type="checkbox" name="brand" value="renault" class="checkbox-filter">
-  <div class="new-checkbox-filter">
-    <span class="option-label">RENAULT</span>
-    <span class="option-new-count">(1)</span>
-  </div>
-</label>
-<label class="filter-option model-container-filter">
-  <input type="checkbox" name="model" value="clio" class="checkbox-filter">
-  <div class="new-checkbox-filter">
-    <span class="option-label">CLIO</span>
-    <span class="option-new-count">(1)</span>
-  </div>
-</label>
+<script>{"count":1}</script>
+<div class="vehicle-card   " data-vo-id="900002">
+  <a href="/trova-veicoli-usati/volkswagen-golf-1202504157"></a>
+  <h3>Volkswagen Golf<span class="car-version"> 1.5 TSI </span></h3>
+  <span class="tag">10 000 km</span><span class="tag">Benzina</span>
+  <span class="tag">05-2024</span><span class="tag">Manuale</span>
+  <span class="price-value">22 900 EUR</span>
+</div>
 </body></html>
 """
+
+VUOTA = '<html><body><script>{"count":2}</script></body></html>'
+
+def _faccetta(etichetta, gruppo="brand"):
+    """Una faccetta nella forma reale del sito: il gruppo si riconosce dal
+    name dell'input, non dall'etichetta in maiuscolo (lo sono anche i modelli,
+    e anche "AUTOMATICO" e "SUV")."""
+    return (
+        f'<label class="filter-option {gruppo}-container-filter">'
+        f'<input type="checkbox" name="{gruppo}" value="{etichetta.lower()}" '
+        f'class="checkbox-filter">'
+        f'<div class="new-checkbox-filter">'
+        f'<span class="option-label">{etichetta}</span>'
+        f'<span class="option-new-count">(1)</span></div></label>'
+    )
+
+
+def _pannello(marche):
+    return (
+        "<html><body>"
+        + "".join(_faccetta(m) for m in marche)
+        + _faccetta("CLIO", "model")
+        + "</body></html>"
+    )
+
+
+# Il pannello della ricerca globale. Deve dichiarare almeno MARCHE_MINIME
+# marche per essere creduto: la ricerca globale vera ne dichiara 49, e un
+# pannello molto piu' corto e' rotto, non piu' piccolo.
+FACCETTE = _pannello(["RENAULT"] + [f"MARCA{i:02d}" for i in range(1, MARCHE_MINIME)])
+
+# Un pannello mutilato: un 200 che passa i controlli ma porta cinque marche su
+# quarantanove.
+FACCETTE_CORTE = _pannello(["RENAULT", "FIAT", "OPEL", "JEEP", "PEUGEOT"])
 
 # Una scheda di dettaglio riconoscibile: basta il CO2 nel dataLayer perche'
 # _dettaglio_vuoto la accetti.
@@ -394,3 +421,48 @@ def test_la_coda_di_dettaglio_conta_solo_gli_arricchiti_e_committa_a_blocchi(
     # Con COMMIT_OGNI=2 su cinque schede: due commit intermedi piu' quello
     # finale. Con un commit solo alla fine questo vale 1.
     assert len(commit_fatti) >= 3
+
+
+@respx.mock
+def test_un_pannello_faccette_mutilato_e_illeggibile_quanto_uno_assente(db_session):
+    # La porta di servizio del controllo sul pannello vuoto: un 200 che porta
+    # cinque marche invece di quarantanove passa il controllo "non vuoto", e
+    # poi aggiorna_annunci riscrive marca e modello di ogni annuncio delle
+    # quarantaquattro marche mancanti con il titolo intero. E' la stessa
+    # distruzione dell'archivio, raggiunta da un'altra porta.
+    _concessionario(db_session)
+    # Una Volkswagen: VOLKSWAGEN e' fra le quarantaquattro marche che il
+    # pannello mutilato non dichiara, quindi accettandolo il giro riscrive
+    # questa riga con brand="Volkswagen Golf" e model=None.
+    db_session.add(
+        SpoticarListing(
+            ref="1202504157", url="/trova-veicoli-usati/volkswagen-golf-1202504157",
+            dealer_geo_code="0000114856", brand="Volkswagen", model="Golf",
+            status="active", detail_scraped=True,
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+        )
+    )
+    db_session.commit()
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(200, text=FACCETTE_CORTE)
+    )
+    # Le pagine di lista sono mockate apposta: se il pannello venisse
+    # accettato, il giro le leggerebbe davvero e il danno sarebbe visibile
+    # sull'annuncio qui sopra invece di nascondersi dietro una richiesta non
+    # mockata.
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856?page=2").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856").mock(
+        return_value=httpx.Response(200, text=PAGINA_GOLF)
+    )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    assert esito.falliti == 1
+    assert esito.pagine == 0
+    assert esito.concessionari == 0
+    riga = db_session.get(SpoticarListing, "1202504157")
+    assert riga.brand == "Volkswagen"
+    assert riga.model == "Golf"

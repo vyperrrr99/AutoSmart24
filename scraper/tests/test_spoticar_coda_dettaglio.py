@@ -166,3 +166,25 @@ def test_un_geo_code_noto_viene_scritto(db_session):
     db_session.commit()
 
     assert db_session.get(SpoticarListing, "1202504156").dealer_geo_code == "0000114856"
+
+
+def test_un_geo_code_sconosciuto_da_solo_non_e_una_prova(db_session):
+    # Il guardiano del dettaglio vuoto e il percorso di scrittura devono
+    # guardare gli stessi campi. dealer_geo_code si scrive solo se il codice
+    # esiste in spoticar_dealers: un codice sconosciuto e' quindi un campo che
+    # la scrittura scarta, e accettarlo come prova chiuderebbe la coda su un
+    # annuncio con ogni campo veicolo vuoto -- per sempre, e in silenzio.
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    arricchito = applica_dettaglio(
+        db_session,
+        "1202504156",
+        SchedaDettaglio(dealer_geo_code="0000000000"),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    assert arricchito is False
+    assert db_session.get(SpoticarListing, "1202504156").detail_scraped is False
+    assert annunci_da_arricchire(db_session) == ["1202504156"]

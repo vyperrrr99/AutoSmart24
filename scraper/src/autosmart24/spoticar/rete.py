@@ -4,6 +4,7 @@ import html as html_mod
 import json
 import re
 from dataclasses import dataclass
+from typing import Iterable
 
 # La sitemap e' enorme (227 file, circa 1,13 milioni di URL) ed e' quasi tutta
 # una fattoria di pagine SEO marca/modello/comune: inutile per trovare le auto.
@@ -48,6 +49,38 @@ def estrai_url_concessionari(sitemap_xml: str) -> list[str]:
 def geo_code_da_url(url: str) -> str | None:
     m = _GEO.search(url.split("?")[0])
     return m.group(1) if m else None
+
+
+def concessionari_dalla_sitemap(urls: Iterable[str]) -> tuple[list[tuple[str, str]], int]:
+    """Le coppie (codice geografico, URL) e quanti URL non si sono potuti leggere.
+
+    Il conteggio degli illeggibili non e' contabilita': lo script disattiva i
+    concessionari spariti dalla sitemap solo se il giro della rete si e'
+    concluso senza fallimenti, e un URL il cui codice non si estrae E' un
+    fallimento -- se il sito cambiasse il formato di quegli indirizzi, un
+    elenco letto a meta' passerebbe per completo e ogni concessionario non
+    riconosciuto verrebbe spento in silenzio. Oggi ne parsano 690 su 690,
+    quindi il caso non capita: e' proprio per questo che, se capitasse, non
+    lo noterebbe nessuno.
+
+    I codici sono anche deduplicati: due indirizzi diversi possono portare
+    allo stesso codice (il suffisso "-0" di disambiguazione), e visitarlo due
+    volte nello stesso giro tenterebbe un secondo INSERT con la stessa
+    chiave primaria.
+    """
+    coppie: list[tuple[str, str]] = []
+    visti: set[str] = set()
+    illeggibili = 0
+    for url in urls:
+        geo = geo_code_da_url(url)
+        if geo is None:
+            illeggibili += 1
+            continue
+        if geo in visti:
+            continue
+        visti.add(geo)
+        coppie.append((geo, url))
+    return coppie, illeggibili
 
 
 def _reale(valore) -> float | None:

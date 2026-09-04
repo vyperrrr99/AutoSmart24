@@ -35,8 +35,8 @@ from autosmart24.spoticar.accoppiamento import (  # noqa: E402
 )
 from autosmart24.spoticar.client import make_spoticar_client  # noqa: E402
 from autosmart24.spoticar.rete import (  # noqa: E402
-    SITEMAP_CONCESSIONARI, estrai_concessionario, estrai_url_concessionari,
-    geo_code_da_url,
+    SITEMAP_CONCESSIONARI, concessionari_dalla_sitemap, estrai_concessionario,
+    estrai_url_concessionari,
 )
 from autosmart24.spoticar.run_manager import esegui_giro  # noqa: E402
 
@@ -68,10 +68,13 @@ except ERRORI_DI_RETE:
     url_rete = []
     falliti_rete += 1
 
-for i, url in enumerate(url_rete, 1):
-    geo = geo_code_da_url(url)
-    if not geo:
-        continue
+# Un URL il cui codice geografico non si estrae conta come fallimento: senza
+# contarlo, un elenco letto a meta' passerebbe per completo e la disattivazione
+# qui sotto spegnerebbe in silenzio i concessionari non riconosciuti.
+coppie_rete, illeggibili = concessionari_dalla_sitemap(url_rete)
+falliti_rete += illeggibili
+
+for i, (geo, url) in enumerate(coppie_rete, 1):
     geo_visti.add(geo)
     riga = sessione.get(SpoticarDealer, geo)
     if riga is not None:
