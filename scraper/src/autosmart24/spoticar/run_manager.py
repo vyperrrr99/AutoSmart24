@@ -25,11 +25,23 @@ DETTAGLIO_PER_GIRO = 2000
 def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
     """Vero se la pagina non ha restituito nulla di riconoscibile.
 
-    Guarda tutti i campi che portano dati (non `ref`, che e' solo un
-    riscontro di quale annuncio si e' letto). co2_emissions_g_km e' trattato
-    a parte perche' 0 e' un valore legittimo per le elettriche: un controllo
-    che si limitasse a `any(...)` sui valori tratterebbe quello zero come
-    "assente" e scarterebbe una scheda che in realta' contiene un dato vero.
+    Guarda solo i campi che `applica_dettaglio` scrive davvero (non `ref`,
+    che e' solo un riscontro di quale annuncio si e' letto; non
+    `dealer_name`/`dealer_city`/`dealer_zip`, che SpoticarListing non ha
+    come colonne e che quindi finiscono nel vuoto). Se il guardiano
+    accettasse come prova un campo che il percorso di scrittura scarta, una
+    pagina che restituisce solo l'identita' del concessionario chiuderebbe
+    la coda lasciando ogni campo veicolo vuoto per sempre -- lo stesso buco
+    per cui questo modulo esiste, solo piu' stretto. Non si perde copertura
+    vera scartandoli: i quattro campi del concessionario vengono dallo
+    stesso blocco dataLayer in dettaglio.py, quindi se dealer_name e'
+    presente lo e' anche dealer_geo_code, che invece si scrive
+    (vedi sotto) e resta nel controllo.
+
+    co2_emissions_g_km e' trattato a parte perche' 0 e' un valore legittimo
+    per le elettriche: un controllo che si limitasse a `any(...)` sui
+    valori tratterebbe quello zero come "assente" e scarterebbe una scheda
+    che in realta' contiene un dato vero.
     """
     if dettaglio.co2_emissions_g_km is not None:
         return False
@@ -41,9 +53,6 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
         dettaglio.origin,
         dettaglio.equipment,
         dettaglio.dealer_geo_code,
-        dettaglio.dealer_name,
-        dettaglio.dealer_city,
-        dettaglio.dealer_zip,
     )
     return not any(altri_campi)
 

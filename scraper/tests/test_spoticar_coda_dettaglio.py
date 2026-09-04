@@ -96,3 +96,29 @@ def test_un_dettaglio_parziale_con_co2_zero_viene_comunque_applicato(db_session)
     riga = db_session.get(SpoticarListing, "1202504156")
     assert riga.detail_scraped is True
     assert riga.co2_emissions_g_km == 0
+
+
+def test_solo_lidentita_del_concessionario_non_marca_larricchimento_come_fatto(db_session):
+    # dealer_name/dealer_city/dealer_zip non sono colonne di SpoticarListing
+    # (solo dealer_geo_code lo e'): se il guardiano li conta come "dato vero"
+    # mentre applica_dettaglio non li scrive da nessuna parte, una pagina che
+    # restituisce solo l'identita' del concessionario chiude la coda con
+    # tutti i campi veicolo ancora vuoti -- lo stesso buco per cui questo
+    # task esiste, solo piu' stretto.
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session,
+        "1202504156",
+        SchedaDettaglio(
+            dealer_name="Spoticar Sesto",
+            dealer_city="sesto san giovanni",
+            dealer_zip="20099",
+        ),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    assert db_session.get(SpoticarListing, "1202504156").detail_scraped is False
+    assert annunci_da_arricchire(db_session) == ["1202504156"]
