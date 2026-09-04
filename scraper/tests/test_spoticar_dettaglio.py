@@ -38,6 +38,15 @@ def test_legge_le_dotazioni():
     # Le entita' HTML vanno sciolte: "start&amp;stop" a database sarebbe
     # un valore che nessuna ricerca testuale trova.
     assert not any("&amp;" in v for v in d.equipment)
+    # Blocca la finestra fissa di 12.000 caratteri che il piano usava per
+    # ritagliare il modale: su questo fixture le dotazioni reali sono 67,
+    # la finestra ne dava solo 48. Soglia larga (60) invece di == 67 perche'
+    # il fixture puo' essere riscaricato se l'auto viene venduta.
+    assert len(d.equipment) >= 60
+    # Blocca il tetto di 80 caratteri per singola voce che il piano usava:
+    # la voce piu' lunga sul fixture reale e' una descrizione ADAS di 249
+    # caratteri, che un tetto a 80 scarterebbe silenziosamente.
+    assert any(len(v) > 80 for v in d.equipment)
 
 
 def test_una_pagina_senza_datalayer_non_esplode():
