@@ -242,34 +242,43 @@ def candidati_spariti(
 def conferma_sparizione(client: RateLimitedClient, url: str, ref: str) -> bool:
     """Rilegge la scheda e dice se e' davvero sparita.
 
-    Solo un 404/410 e' una prova. Un redirect non lo e' mai, nemmeno quando
-    la destinazione non porta piu' la nostra referenza: puo' essere un
-    semplice cambio di indirizzo della stessa auto (la referenza e' ancora
-    nell'URL, non e' una sparizione), ma puo' anche essere un redirect verso
-    la lista generica del modello -- ed e' proprio questo il caso, non
-    quello opposto, che su AutoScout24 ha prodotto 373 vendite inventate:
-    la lista non porta alcuna referenza, quindi trattare "la referenza non
-    c'e' nella destinazione" come prova avrebbe marcato sparito ogni
-    annuncio soggetto a quel redirect, vivo o no. Un redirect qualunque
-    lascia quindi l'annuncio attivo, come un blocco: non e' prova ne' in un
-    senso ne' nell'altro, si ritenta al giro successivo.
+    Misurato sul sito vero il 04/09/2026: spoticar.it non risponde MAI 404
+    per un annuncio sparito. Quattro richieste dirette (una scheda viva,
+    una con una referenza inesistente, una con lo slug sbagliato ma una
+    referenza vera, una con una referenza malformata) hanno dato 200 sulla
+    scheda viva e 307 verso https://www.spoticar.it/trova-veicoli-usati
+    -- la ricerca generica -- su tutte e tre le altre. Il ramo redirect e'
+    quindi quello che scatta davvero in produzione; il ramo 404/410 resta
+    per un eventuale cambio futuro del sito e non costa nulla da tenere,
+    ma oggi non si attiva mai. Toglierlo come "codice morto" spegnerebbe
+    la funzione in silenzio se il sito tornasse a rispondere in modo
+    standard.
 
-    `ref` resta in firma perche' fa parte dell'interfaccia (e di un
-    eventuale controllo di identita' futuro, se il sito iniziera' a
-    rispondere in modo piu' specifico): con le prove disponibili oggi non
-    serve a decidere nulla, dato che nessun redirect conferma la sparizione.
+    Un redirect conferma la sparizione solo se la destinazione non porta
+    piu' la nostra referenza: se la porta ancora, il sito ha soltanto
+    spostato la stessa auto a un nuovo indirizzo, non l'ha tolta. Questo
+    e' diverso dal caso AutoScout24 dei 373 falsi venduti: li' il codice
+    *seguiva* il redirect (scaricando una pagina da diecimila risultati
+    migliaia di volte, causa dei blocchi) e la conclusione era "venduto",
+    un fatto commerciale senza prova. Qui non si segue nulla
+    (`follow_redirects=False`) e si scrive solo "sparito", che a
+    differenza di "venduto" non pretende di sapere perche'.
     """
     completo = url if url.startswith("http") else f"{BASE_URL}{url}"
     try:
-        client.get(completo, follow_redirects=False)
+        risposta = client.get(completo, follow_redirects=False)
     except httpx.HTTPStatusError as exc:
         return exc.response.status_code in (404, 410)
     except BlockedError:
-        # Un blocco non e' una sparizione: si lascia l'annuncio attivo e si
+        # Un blocco non e' una sparizione: non si e' potuto guardare, non
+        # vuol dire che non c'e' piu'. Si lascia l'annuncio attivo e si
         # ritenta al giro successivo.
         return False
-    # Se non e' scattata un'eccezione la risposta e' un 2xx (la scheda c'e'
-    # ancora) o un redirect (vedi sopra): in nessuno dei due casi e' prova.
+
+    if risposta.is_redirect:
+        destinazione = str(risposta.headers.get("location", ""))
+        return ref not in destinazione
+    # Un 2xx: la scheda c'e' ancora.
     return False
 
 

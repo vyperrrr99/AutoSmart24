@@ -56,18 +56,21 @@ def test_una_pagina_ancora_viva_non_conferma_nulla():
 
 
 @respx.mock
-def test_un_redirect_alla_lista_non_conferma_la_sparizione():
-    # E' la trappola che su AutoScout24 ha prodotto 373 vendite inventate:
-    # la pagina sparita rimanda alla lista del modello, e seguire il redirect
-    # fa credere che l'annuncio esista ancora -- o, peggio, lo fa contare come
-    # venduto senza prova. Qui la destinazione non porta la nostra referenza,
-    # quindi non prova nulla.
+def test_un_redirect_a_una_lista_senza_la_nostra_referenza_conferma_la_sparizione():
+    # Corretto nel fix round 1 del Task 8: la prima versione di questo test
+    # si aspettava False qui, ragionando per analogia col caso AutoScout24
+    # (dove SEGUIRE un redirect verso una lista ha prodotto 373 vendite
+    # inventate). Ma li' il difetto era seguire il redirect e concludere
+    # "venduto" senza prova; qui non si segue nulla e si scrive solo
+    # "sparito". La misura sul sito vero (vedi il test sotto) conferma che
+    # un redirect verso una destinazione senza la nostra referenza e'
+    # esattamente il segnale che spoticar.it manda per un annuncio tolto.
     respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-2").mock(
         return_value=httpx.Response(
             302, headers={"location": "https://www.spoticar.it/trova-veicoli-usati/renault"}
         )
     )
-    assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2") is False
+    assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2") is True
 
 
 @respx.mock
@@ -79,6 +82,22 @@ def test_un_redirect_alla_stessa_referenza_e_solo_un_cambio_di_indirizzo():
         )
     )
     assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2") is False
+
+
+@respx.mock
+def test_il_307_reale_misurato_su_spoticar_il_04_09_2026_conferma_la_sparizione():
+    # Misura diretta sul sito vero il 04/09/2026: una referenza inesistente,
+    # uno slug sbagliato con una referenza vera, e una referenza malformata
+    # hanno dato tutte e tre 307 verso la ricerca generica -- mai 404. E'
+    # questo il segnale che conferma_sparizione deve riconoscere davvero in
+    # produzione: il ramo 404/410 e' insurance per un cambio futuro del
+    # sito, ma oggi non si attiva mai.
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-2").mock(
+        return_value=httpx.Response(
+            307, headers={"location": "https://www.spoticar.it/trova-veicoli-usati"}
+        )
+    )
+    assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2") is True
 
 
 def test_marcare_sparito_registra_la_data(db_session):
