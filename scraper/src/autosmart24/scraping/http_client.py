@@ -46,11 +46,20 @@ class RateLimitedClient:
     # frequenza su quell'IP, che e' il modo piu' rapido per far bloccare
     # entrambe invece di aggiungere capacita'.
     proxy_url: str | None = None
+    # Header aggiuntivi per un sito che non si accontenta dello user-agent.
+    # Spoticar sta dietro Akamai, che rifiuta con 403 chi non manda l'insieme
+    # completo di un browser -- misurato il 04/09/2026 togliendone uno alla
+    # volta. Default `None`: AutoScout24 continua a mandare esattamente cio'
+    # che mandava prima.
+    extra_headers: dict[str, str] | None = None
     client: httpx.Client = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        headers = {"User-Agent": self.user_agent, "Accept-Language": "it-IT,it;q=0.9"}
+        if self.extra_headers:
+            headers.update(self.extra_headers)
         self.client = httpx.Client(
-            headers={"User-Agent": self.user_agent, "Accept-Language": "it-IT,it;q=0.9"},
+            headers=headers,
             timeout=15.0,
             follow_redirects=True,
             proxy=self.proxy_url,
@@ -110,6 +119,7 @@ def make_client(
     sleep_fn: Callable[[float], None] = time.sleep,
     retries: int = 2,
     proxy_url: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> RateLimitedClient:
     # `or None` e non `get(..., None)`: in un file di ambiente si disattiva una
     # variabile lasciandola vuota, e una stringa vuota passata a httpx non e'
@@ -123,4 +133,5 @@ def make_client(
         rate_controller=rate_controller,
         sleep_fn=sleep_fn,
         retries=retries,
+        extra_headers=extra_headers,
     )
