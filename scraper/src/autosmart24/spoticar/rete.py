@@ -60,17 +60,27 @@ def _reale(valore) -> float | None:
 def estrai_concessionario(html: str, url: str) -> Concessionario:
     geo = geo_code_da_url(url) or ""
 
-    nome = None
-    m = _TITOLO.search(html)
-    if m:
-        # Il titolo e' "NOME a CITTA | SPOTICAR": si tiene la parte prima
-        # della barra, che e' il nome commerciale completo.
-        nome = html_mod.unescape(m.group(1).split("|")[0]).strip() or None
-
     citta = cap = None
     m = _INDIRIZZO.search(html)
     if m:
         cap, citta = m.group(1), html_mod.unescape(m.group(2)).strip() or None
+
+    nome = None
+    m = _TITOLO.search(html)
+    if m:
+        # Il titolo e' sempre "NOME a CITTA | SPOTICAR": " a CITTA" e' un
+        # suffisso SEO templato, non parte del nome commerciale. Prova
+        # decisiva: "SPOTICAR AUTOMASTER DUE FERRARA a FERRARA", dove
+        # "FERRARA" compare due volte, una nel nome vero e una nel suffisso.
+        # Si toglie il suffisso solo se combacia esattamente con la citta'
+        # gia' estratta dall'indirizzo, non splittando su " a " in generale:
+        # un concessionario chiamato "AUTO A MOTORE" verrebbe troncato in
+        # silenzio. Senza una citta' con cui confrontare, si lascia stare.
+        nome = html_mod.unescape(m.group(1).split("|")[0]).strip() or None
+        if nome and citta:
+            suffisso = f" a {citta}"
+            if nome.lower().endswith(suffisso.lower()):
+                nome = nome[: -len(suffisso)].strip() or None
 
     lat = lon = None
     m = _DRUPAL.search(html)

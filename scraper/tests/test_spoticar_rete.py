@@ -37,7 +37,10 @@ def test_la_pagina_del_concessionario_da_lanagrafica():
     c = estrai_concessionario(html, "/concessionari/sesto-san-giovanni-0000114856")
     assert isinstance(c, Concessionario)
     assert c.geo_code == "0000114856"
-    assert c.name and "SESTO SAN GIOVANNI" in c.name.upper()
+    # Il titolo grezzo e' "SPOTICAR STELLANTIS &YOU SESTO SAN GIOVANNI a
+    # SESTO SAN GIOVANNI": il suffisso " a SESTO SAN GIOVANNI" va tolto
+    # perche' e' il pattern SEO templato, non parte del nome.
+    assert c.name == "SPOTICAR STELLANTIS &YOU SESTO SAN GIOVANNI"
     assert c.city == "SESTO SAN GIOVANNI"
     assert c.zip_code == "20099"
     # Sesto San Giovanni e' vicino Milano: latitudine ~45.5, longitudine ~9.2.
@@ -56,3 +59,41 @@ def test_una_pagina_vuota_non_esplode():
     assert c.zip_code is None
     assert c.latitude is None
     assert c.longitude is None
+
+
+def _pagina(titolo: str, cap_citta: tuple[str, str] | None) -> str:
+    """Costruisce un HTML minimo con solo titolo e (opzionale) blocco indirizzo."""
+    indirizzo = ""
+    if cap_citta:
+        cap, citta = cap_citta
+        indirizzo = f'<span class=" zip-code">{cap}</span><span>{citta}</span>'
+    return f"<title>{titolo} | SPOTICAR</title>{indirizzo}"
+
+
+def test_il_nome_perde_il_suffisso_a_citta_solo_se_combacia():
+    # Caso decisivo: il nome base non contiene affatto la citta', quindi con
+    # uno split ingenuo su " a " o senza alcuna pulizia il test fallirebbe.
+    html = _pagina("GUADAGNI S.P.A. a AGRIGENTO", ("92100", "AGRIGENTO"))
+    c = estrai_concessionario(html, "/concessionari/agrigento-0000000002")
+    assert c.name == "GUADAGNI S.P.A."
+
+    # Il nome contiene gia' "FERRARA" per conto suo: solo il suffisso finale
+    # va tolto, non un " a FERRARA" trovato piu' in mezzo per caso.
+    html = _pagina(
+        "SPOTICAR AUTOMASTER DUE FERRARA a FERRARA", ("44100", "FERRARA")
+    )
+    c = estrai_concessionario(html, "/concessionari/ferrara-0000000003")
+    assert c.name == "SPOTICAR AUTOMASTER DUE FERRARA"
+
+    # Il suffisso finale " a X" non corrisponde alla citta' estratta: si
+    # lascia stare, non si splitta su " a " in generale. Un concessionario
+    # chiamato "AUTO A MOTORE" non deve perdere pezzi di nome per sbaglio.
+    html = _pagina("AUTO A MOTORE a ROMA", ("20100", "MILANO"))
+    c = estrai_concessionario(html, "/concessionari/milano-0000000004")
+    assert c.name == "AUTO A MOTORE a ROMA"
+
+    # Senza blocco indirizzo non c'e' una citta' con cui confrontare: meglio
+    # lasciare il nome intatto che indovinare.
+    html = _pagina("GUADAGNI S.P.A. a AGRIGENTO", None)
+    c = estrai_concessionario(html, "/concessionari/agrigento-0000000005")
+    assert c.name == "GUADAGNI S.P.A. a AGRIGENTO"
