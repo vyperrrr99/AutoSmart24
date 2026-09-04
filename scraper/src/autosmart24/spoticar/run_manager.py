@@ -14,7 +14,7 @@ from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
 from autosmart24.spoticar.client import BASE_URL
 from autosmart24.spoticar.dettaglio import SchedaDettaglio, estrai_dettaglio
 from autosmart24.spoticar.lista import (
-    SchedaLista, estrai_marche, estrai_schede, separa_marca_modello,
+    SchedaLista, estrai_marche_dichiarate, estrai_schede, separa_marca_modello,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,20 @@ PAGINE_MASSIME_PER_CONCESSIONARIO = 60
 # Va tarato misurando la durata del primo giro, come si e' fatto per
 # DETAIL_PAGES_PER_RUN su AutoScout24.
 DETTAGLIO_PER_GIRO = 2000
+
+# Ogni quante scritture si fa commit dentro una fase lunga.
+#
+# La fase di dettaglio legge fino a 2.000 pagine a 3-8 secondi l'una: da una
+# a quattro ore e mezza. Con un solo commit alla fine, su Postgres quella
+# transazione resta aperta per tutto il tempo e blocca l'orizzonte xmin
+# dell'INTERO database -- comprese le `listings`, che lo scraper AutoScout24
+# riscrive tutta la notte: l'autovacuum non puo' piu' recuperare le versioni
+# morte e la tabella cresce. E un'interruzione a meta' butterebbe via tutte
+# le schede lette fino a quel punto.
+COMMIT_OGNI = 50
+
+# La ricerca globale: e' da qui che si legge il pannello delle faccette.
+PERCORSO_RICERCA = "/trova-veicoli-usati"
 
 
 def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
@@ -71,6 +85,34 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
     return not any(altri_campi)
 
 
+def _marche_del_giro(client: RateLimitedClient) -> list[str]:
+    """L'elenco delle marche dichiarate dalla ricerca globale, una volta a giro.
+
+    Restituisce una lista vuota se la pagina non si e' potuta leggere: e' il
+    chiamante a decidere cosa farne, e la decisione non e' "proseguire come
+    se niente fosse" -- vedi esegui_giro.
+    """
+    try:
+        risposta = client.get(f"{BASE_URL}{PERCORSO_RICERCA}")
+    except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
+        logger.warning("Spoticar: pannello delle faccette non raggiungibile")
+        return []
+    return estrai_marche_dichiarate(risposta.text)
+
+
+def _url_assoluto(url: str) -> str:
+    """L'unica convenzione del modulo per passare da un URL di scheda a uno
+    assoluto. Le schede sono memorizzate con il percorso relativo, ma nulla
+    nel modello lo garantisce: concatenare alla cieca un URL gia' assoluto
+    produrrebbe "https://www.spoticar.ithttps://...". Prima c'erano due
+    convenzioni diverse nello stesso file, una per ramo."""
+    return url if url.startswith("http") else f"{BASE_URL}{url}"
+
+
+def _concessionario_noto(session: Session, geo_code: str) -> bool:
+    return session.get(SpoticarDealer, geo_code) is not None
+
+
 def _ultimo_prezzo_registrato(session: Session, ref: str) -> int | None:
     return session.execute(
         select(SpoticarPriceHistory.price)
@@ -97,6 +139,20 @@ def aggiorna_annunci(
 
     for scheda in schede:
         brand, model = separa_marca_modello(scheda.titolo, marche)
+        if not model:
+            # Nessuna marca dell'elenco fa da prefisso a questo titolo: resta
+            # tutto dentro `brand` e il modello e' vuoto. Non si indovina uno
+            # split sul primo spazio ("Alfa Romeo Giulia" darebbe "Alfa"),
+            # perche' una marca sbagliata produce accoppiamenti sbagliati e un
+            # accoppiamento mancante e' molto meno grave di uno inventato.
+            # Ma non deve succedere in silenzio: una marca nuova sul sito
+            # uscirebbe dal confronto senza che nessuno se ne accorga, che e'
+            # esattamente il modo in cui un buco diventa permanente.
+            logger.warning(
+                "Spoticar: titolo non separabile in marca e modello (marca "
+                "assente dalle faccette?): %r",
+                scheda.titolo,
+            )
         riga = session.get(SpoticarListing, scheda.ref)
         e_nuovo = riga is None
 
@@ -195,8 +251,13 @@ def applica_dettaglio(
     dettaglio: SchedaDettaglio,
     *,
     ora: dt.datetime,
-) -> None:
+) -> bool:
     """Scrive una scheda di dettaglio gia' estratta sull'annuncio corrispondente.
+
+    Restituisce True solo se l'annuncio e' stato davvero arricchito, cioe' se
+    `detail_scraped` e' passato a vero. Serve a chi conta: sommare le pagine
+    *lette* invece degli annunci *arricchiti* gonfia il numero proprio nei
+    giri in cui il sito risponde male, cioe' quando quel numero conta di piu'.
 
     Se la pagina non ha restituito nulla di riconoscibile non si tocca
     `detail_scraped`: altrimenti l'annuncio uscirebbe dalla coda per sempre
@@ -206,12 +267,12 @@ def applica_dettaglio(
     """
     riga = session.get(SpoticarListing, ref)
     if riga is None:
-        return
+        return False
 
     riga.last_checked_at = ora
 
     if _dettaglio_vuoto(dettaglio):
-        return
+        return False
 
     riga.plate = dettaglio.plate or riga.plate
     riga.vin_partial = dettaglio.vin_partial or riga.vin_partial
@@ -224,9 +285,19 @@ def applica_dettaglio(
     riga.origin = dettaglio.origin or riga.origin
     if dettaglio.equipment:
         riga.equipment = dettaglio.equipment
-    if dettaglio.dealer_geo_code:
+    if dettaglio.dealer_geo_code and _concessionario_noto(
+        session, dettaglio.dealer_geo_code
+    ):
+        # Solo se il codice esiste davvero in spoticar_dealers. Su Postgres la
+        # chiave esterna rifiuterebbe un codice sconosciuto e si porterebbe
+        # dietro l'intero batch di dettagli; su SQLite le FK non sono
+        # applicate, quindi nessun test potrebbe accorgersene -- il controllo
+        # deve stare qui, non nello schema. Un codice sconosciuto e' possibile:
+        # la scheda di dettaglio puo' nominare un punto vendita comparso dopo
+        # l'ultimo giro della rete.
         riga.dealer_geo_code = dettaglio.dealer_geo_code
     riga.detail_scraped = True
+    return True
 
 
 def candidati_spariti(
@@ -275,15 +346,20 @@ def conferma_sparizione(client: RateLimitedClient, url: str, ref: str) -> bool:
     (`follow_redirects=False`) e si scrive solo "sparito", che a
     differenza di "venduto" non pretende di sapere perche'.
     """
-    completo = url if url.startswith("http") else f"{BASE_URL}{url}"
     try:
-        risposta = client.get(completo, follow_redirects=False)
+        risposta = client.get(_url_assoluto(url), follow_redirects=False)
     except httpx.HTTPStatusError as exc:
         return exc.response.status_code in (404, 410)
-    except BlockedError:
+    except (BlockedError, httpx.TransportError):
         # Un blocco non e' una sparizione: non si e' potuto guardare, non
         # vuol dire che non c'e' piu'. Si lascia l'annuncio attivo e si
-        # ritenta al giro successivo.
+        # ritenta al giro successivo. Vale identico per un timeout o una
+        # connessione caduta: httpx.TransportError e' quello che il client
+        # rilancia quando ha finito i tentativi, non e' parente di
+        # HTTPStatusError e va intercettato a parte. Senza questo ramo un solo
+        # timeout mentre si controlla una sparizione risaliva fuori da
+        # esegui_giro e fermava il giro intero -- ogni concessionario
+        # successivo mai visitato, la coda di dettaglio mai raggiunta.
         return False
 
     if risposta.is_redirect:
@@ -330,13 +406,35 @@ def esegui_giro(
     concessionari.
     """
     esito = RisultatoGiro()
-    marche: list[str] = []
+
+    # Il pannello delle faccette si legge UNA volta per giro dalla ricerca
+    # globale, e non si accumula dalle pagine dei concessionari. Misurato sui
+    # fixture reali: la ricerca globale dichiara 49 marche, la pagina di un
+    # concessionario 17. Prendendolo dal primo concessionario che risponde,
+    # ogni marca che quel concessionario non tiene in stock resterebbe senza
+    # separazione per tutti e 690 -- `brand` diventa il titolo intero e
+    # `model` resta vuoto, e quell'auto non si accoppia su nessuna delle due
+    # passate.
+    marche = _marche_del_giro(client)
 
     concessionari = list(
         session.execute(
             select(SpoticarDealer.geo_code).where(SpoticarDealer.active.is_(True))
         ).scalars()
     )
+    if not marche:
+        # Senza elenco delle marche il giro delle liste non e' soltanto
+        # incompleto: aggiorna_annunci riscriverebbe `brand` e `model` di ogni
+        # annuncio che incontra, quindi DISTRUGGEREBBE la separazione gia'
+        # corretta di tutto l'archivio. Si salta la fase delle liste (e con
+        # essa le sparizioni, che dipendono da cosa il giro ha visto) e si
+        # prosegue con la coda di dettaglio, che dalle marche non dipende.
+        logger.error(
+            "Spoticar: pannello delle faccette non disponibile, "
+            "fase delle liste saltata per non riscrivere marca e modello"
+        )
+        esito.falliti += 1
+        concessionari = []
 
     for geo_code in concessionari:
         # Azzerato a ogni concessionario: se sopravvivesse al giro successivo,
@@ -353,11 +451,6 @@ def esegui_giro(
                     url = f"{url}?page={pagina}"
                 risposta = client.get(url)
                 esito.pagine += 1
-                # L'elenco delle marche serve a separare marca e modello nel
-                # titolo. Si prende dalla prima pagina utile del giro: e' lo
-                # stesso per tutto il sito.
-                if not marche:
-                    marche = [m for m in estrai_marche(risposta.text) if m.isupper()]
                 schede = estrai_schede(risposta.text)
                 if not schede:
                     break
@@ -402,23 +495,50 @@ def esegui_giro(
             continue
 
         esito.concessionari += 1
-        for ref in candidati_spariti(session, geo_code, visti):
-            riga = session.get(SpoticarListing, ref)
-            if riga and conferma_sparizione(client, riga.url, ref):
-                marca_sparito(session, ref, ora=ora)
-                esito.spariti += 1
+        # Il terzo ciclo della funzione, isolato come gli altri due. Oggi
+        # conferma_sparizione assorbe da sola blocchi, errori di stato e
+        # errori di trasporto, quindi qui non dovrebbe risalire nulla: ma se
+        # un domani smettesse di farlo, senza questa rete un solo timeout
+        # mentre si controlla una sparizione costerebbe di nuovo ogni
+        # concessionario successivo e l'intera coda di dettaglio. Non guardare
+        # non e' una prova di assenza: gli annunci di questo concessionario
+        # restano attivi e si riprovano al giro dopo.
+        try:
+            for ref in candidati_spariti(session, geo_code, visti):
+                riga = session.get(SpoticarListing, ref)
+                if riga and conferma_sparizione(client, riga.url, ref):
+                    marca_sparito(session, ref, ora=ora)
+                    esito.spariti += 1
+        except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
+            logger.warning(
+                "Spoticar: errore durante il controllo delle sparizioni del "
+                "concessionario %s", geo_code,
+            )
+            esito.falliti += 1
+            session.rollback()
+            continue
         session.commit()
 
-    for ref in annunci_da_arricchire(session, tetto=tetto_dettaglio):
+    da_arricchire = annunci_da_arricchire(session, tetto=tetto_dettaglio)
+    for letti, ref in enumerate(da_arricchire, 1):
         riga = session.get(SpoticarListing, ref)
         if riga is None:
             continue
         try:
-            risposta = client.get(f"{BASE_URL}{riga.url}")
+            risposta = client.get(_url_assoluto(riga.url))
         except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
             continue
-        applica_dettaglio(session, ref, estrai_dettaglio(risposta.text), ora=ora)
-        esito.arricchiti += 1
+        if applica_dettaglio(session, ref, estrai_dettaglio(risposta.text), ora=ora):
+            # Contati solo gli annunci davvero arricchiti, non le pagine
+            # lette: una scheda scartata come vuota lascia `detail_scraped` a
+            # falso e resta in coda, quindi contarla farebbe sembrare smaltito
+            # un arretrato che non si e' mosso.
+            esito.arricchiti += 1
+        # Commit periodico: vedi COMMIT_OGNI. Il costo di una transazione
+        # aperta per ore non lo paga solo questo giro, lo paga tutto il
+        # database.
+        if letti % COMMIT_OGNI == 0:
+            session.commit()
     session.commit()
 
     return esito

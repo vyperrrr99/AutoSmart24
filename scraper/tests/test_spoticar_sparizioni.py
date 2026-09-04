@@ -110,3 +110,29 @@ def test_marcare_sparito_registra_la_data(db_session):
     riga = db_session.get(SpoticarListing, "2")
     assert riga.status == "disappeared"
     assert riga.disappeared_at == ORA
+
+
+@respx.mock
+def test_un_timeout_non_conferma_la_sparizione():
+    # httpx.TransportError e' quello che il client rilancia dopo aver esaurito
+    # i tentativi. Non e' parente di HTTPStatusError e va intercettato a
+    # parte. Non aver potuto guardare non e' una prova che l'annuncio non ci
+    # sia piu': si risponde False, come per un blocco. Senza questo ramo
+    # l'eccezione risaliva fino a esegui_giro e fermava il giro intero.
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-2").mock(
+        side_effect=httpx.ConnectTimeout("timeout")
+    )
+    assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2") is False
+
+
+@respx.mock
+def test_un_url_gia_assoluto_non_viene_concatenato_di_nuovo():
+    # Le due convenzioni per costruire l'URL assoluto dentro run_manager sono
+    # state unificate in _url_assoluto: un URL gia' assoluto non deve
+    # diventare "https://www.spoticar.ithttps://...".
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-2").mock(
+        return_value=httpx.Response(404, text="non c'e'")
+    )
+    assert conferma_sparizione(
+        _istantaneo(), f"{BASE_URL}/trova-veicoli-usati/auto-2", "2"
+    ) is True

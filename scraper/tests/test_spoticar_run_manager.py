@@ -126,3 +126,35 @@ def test_un_prezzo_cambiato_su_due_pagine_dello_stesso_giro_non_duplica_la_stori
 
     prezzi = [r.price for r in db_session.query(SpoticarPriceHistory).order_by(SpoticarPriceHistory.id)]
     assert prezzi == [12900, 12400]
+
+
+def test_una_marca_assente_dalle_faccette_non_sparisce_in_silenzio(db_session, caplog):
+    # Il minor rimandato dal Task 6. "Lynk Co 01" ha chiaramente un modello,
+    # ma sulle faccette reali il marchio e' scritto "LYNC CO" (refuso del
+    # sito), quindi nessuna marca nota fa da prefisso.
+    #
+    # Cosa NON deve fare: indovinare uno split sul primo spazio. Darebbe marca
+    # "Lynk", e su "Alfa Romeo Giulia" darebbe "Alfa": una marca sbagliata
+    # produce accoppiamenti sbagliati, e un accoppiamento inventato e' molto
+    # peggio di uno mancante.
+    # Cosa DEVE fare: dirlo. In silenzio, una marca nuova sul sito uscirebbe
+    # dal confronto senza che nessuno se ne accorga.
+    scheda = SchedaLista(
+        ref="1202599999", vo_id="1893999",
+        url="/trova-veicoli-usati/lynk-co-01-1202599999",
+        titolo="Lynk Co 01", versione="1.5 PHEV",
+        mileage_km=12000, fuel="Ibrido",
+        first_registration=dt.date(2024, 5, 1),
+        gearbox="Automatico", price=29900,
+    )
+    with caplog.at_level("WARNING"):
+        aggiorna_annunci(db_session, [scheda], "0000114856", MARCHE, ora=ORA)
+    db_session.commit()
+
+    riga = db_session.get(SpoticarListing, "1202599999")
+    assert riga.brand == "Lynk Co 01"
+    assert riga.model is None
+    assert any(
+        "non separabile" in r.getMessage() and "Lynk Co 01" in r.getMessage()
+        for r in caplog.records
+    ), "una marca sconosciuta e' passata in silenzio"

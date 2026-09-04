@@ -5,20 +5,20 @@ import respx
 
 from autosmart24.db.models import SpoticarDealer, SpoticarListing
 from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
-from autosmart24.spoticar.run_manager import esegui_giro
+from autosmart24.spoticar import run_manager
+from autosmart24.spoticar.run_manager import PERCORSO_RICERCA, esegui_giro
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
 
+# La pagina di un concessionario NON porta il pannello marche che serve a
+# separare marca e modello: quello si legge una volta a giro dalla ricerca
+# globale (vedi FACCETTE). Il pannello di un concessionario elenca solo le
+# marche che quel concessionario tiene in stock -- 17 contro 49 sul fixture
+# reale -- quindi prenderlo da qui lascerebbe senza separazione ogni marca
+# che il primo concessionario del giro non vende.
 PAGINA = """
 <html><body>
 <script>{"count":2}</script>
-<!-- Il pannello faccette e' quello che permette a esegui_giro di separare
-     marca e modello (separa_marca_modello ha bisogno dell'elenco marche).
-     Una pagina reale ne porta centinaia; qui basta quella che serve alla
-     scheda sotto, altrimenti il titolo non si dividerebbe mai e brand
-     resterebbe "Renault Clio" per intero -- non e' un caso limite, e' cio'
-     che succede davvero se questo pannello manca. -->
-<span class="option-label">RENAULT</span><span class="option-new-count">(1)</span>
 <div class="vehicle-card   " data-vo-id="900001">
   <a href="/trova-veicoli-usati/renault-clio-1202504156"></a>
   <h3>Renault Clio<span class="car-version"> 1.0 SCE </span></h3>
@@ -30,6 +30,44 @@ PAGINA = """
 """
 
 VUOTA = '<html><body><script>{"count":2}</script></body></html>'
+
+# Il pannello della ricerca globale, nella forma reale: il gruppo delle marche
+# si riconosce dal name="brand" dell'input, non dal fatto che l'etichetta sia
+# in maiuscolo (lo sono anche i modelli, e anche "AUTOMATICO" e "SUV").
+FACCETTE = """
+<html><body>
+<label class="filter-option brand-container-filter">
+  <input type="checkbox" name="brand" value="renault" class="checkbox-filter">
+  <div class="new-checkbox-filter">
+    <span class="option-label">RENAULT</span>
+    <span class="option-new-count">(1)</span>
+  </div>
+</label>
+<label class="filter-option model-container-filter">
+  <input type="checkbox" name="model" value="clio" class="checkbox-filter">
+  <div class="new-checkbox-filter">
+    <span class="option-label">CLIO</span>
+    <span class="option-new-count">(1)</span>
+  </div>
+</label>
+</body></html>
+"""
+
+# Una scheda di dettaglio riconoscibile: basta il CO2 nel dataLayer perche'
+# _dettaglio_vuoto la accetti.
+DETTAGLIO = (
+    '<html><body><script>var dataLayer = [{"vehicleCO2":"121"}];</script>'
+    "</body></html>"
+)
+
+
+def _rotta_faccette():
+    """Va registrata in ogni test che chiama esegui_giro: senza pannello,
+    la fase delle liste viene saltata apposta (riscriverebbe marca e modello
+    di tutto l'archivio con il titolo intero)."""
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(200, text=FACCETTE)
+    )
 
 
 def _istantaneo():
@@ -64,6 +102,7 @@ def _annuncio_preesistente(session, ref, geo):
 def test_il_giro_legge_le_liste_e_si_ferma_a_pagina_vuota(db_session):
     _concessionario(db_session)
     db_session.commit()
+    _rotta_faccette()
     # La rotta con query va registrata PRIMA di quella senza: respx sceglie la
     # prima rotta che accetta la richiesta, e una rotta senza vincoli sulla
     # query ne accetta qualunque, query compresa. Registrata dopo, non
@@ -84,6 +123,9 @@ def test_il_giro_legge_le_liste_e_si_ferma_a_pagina_vuota(db_session):
     assert esito.pagine == 2
     assert esito.nuovi == 1
     riga = db_session.get(SpoticarListing, "1202504156")
+    # La separazione viene dal pannello globale: la pagina del concessionario
+    # non ne porta uno. Prendendo le marche dalle pagine dei concessionari,
+    # qui brand sarebbe "Renault Clio" e model None.
     assert riga.brand == "Renault"
     assert riga.model == "Clio"
 
@@ -100,6 +142,7 @@ def test_un_concessionario_bloccato_non_ferma_gli_altri(db_session):
     # che non ci sia piu'.
     _annuncio_preesistente(db_session, "800001", "0000000001")
     db_session.commit()
+    _rotta_faccette()
     respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000001").mock(
         return_value=httpx.Response(403, text="Access Denied")
     )
@@ -138,6 +181,7 @@ def test_un_concessionario_con_errore_del_server_non_ferma_gli_altri(db_session)
     _concessionario(db_session, "0000114856")
     _annuncio_preesistente(db_session, "800002", "0000000002")
     db_session.commit()
+    _rotta_faccette()
     respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000002").mock(
         return_value=httpx.Response(500, text="Internal Server Error")
     )
@@ -163,3 +207,190 @@ def test_un_concessionario_con_errore_del_server_non_ferma_gli_altri(db_session)
     vecchio = db_session.get(SpoticarListing, "800002")
     assert vecchio.status == "active"
     assert vecchio.disappeared_at is None
+
+
+@respx.mock
+def test_senza_pannello_faccette_le_liste_non_si_toccano(db_session):
+    # Se il pannello globale non si legge, aggiorna_annunci riscriverebbe
+    # brand e model di OGNI annuncio che incontra usando un elenco vuoto:
+    # brand = titolo intero, model = None. Non e' un giro incompleto, e' un
+    # giro che distrugge la separazione gia' corretta di tutto l'archivio.
+    # La fase delle liste va saltata, contata fra i falliti, e la coda di
+    # dettaglio deve proseguire lo stesso perche' dalle marche non dipende.
+    _concessionario(db_session)
+    db_session.add(
+        SpoticarListing(
+            ref="1202504156", url="/trova-veicoli-usati/renault-clio-1202504156",
+            dealer_geo_code="0000114856", brand="Renault", model="Clio",
+            status="active", detail_scraped=False,
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+        )
+    )
+    db_session.commit()
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(500, text="boom")
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/renault-clio-1202504156").mock(
+        return_value=httpx.Response(200, text=DETTAGLIO)
+    )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA)
+    db_session.commit()
+
+    assert esito.falliti == 1
+    assert esito.pagine == 0
+    assert esito.concessionari == 0
+    riga = db_session.get(SpoticarListing, "1202504156")
+    assert riga.brand == "Renault"
+    assert riga.model == "Clio"
+    # La coda di dettaglio non dipende dalle marche e va avanti.
+    assert esito.arricchiti == 1
+    assert riga.co2_emissions_g_km == 121
+
+
+@respx.mock
+def test_il_giro_conferma_una_sparizione(db_session):
+    # Nessun test guidava esegui_giro lungo il percorso delle sparizioni: si
+    # fermavano tutti a `tetto_dettaglio=0` prima di arrivarci.
+    _concessionario(db_session)
+    _annuncio_preesistente(db_session, "800009", "0000114856")
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856?page=2").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856").mock(
+        return_value=httpx.Response(200, text=PAGINA)
+    )
+    # L'annuncio vecchio non e' nella lista e la sua scheda rimanda alla
+    # ricerca generica senza la referenza: il 307 misurato sul sito vero.
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/vecchio-annuncio-800009").mock(
+        return_value=httpx.Response(
+            307, headers={"location": "https://www.spoticar.it/trova-veicoli-usati"}
+        )
+    )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    assert esito.spariti == 1
+    riga = db_session.get(SpoticarListing, "800009")
+    assert riga.status == "disappeared"
+    assert riga.disappeared_at == ORA
+
+
+@respx.mock
+def test_un_timeout_mentre_si_controlla_una_sparizione_non_ferma_il_giro(db_session):
+    # Il terzo ciclo di esegui_giro stava fuori da entrambi gli except, e
+    # conferma_sparizione non intercettava httpx.TransportError -- che e'
+    # proprio cio' che il client rilancia quando ha esaurito i tentativi. Un
+    # solo timeout qui fermava il giro intero: ogni concessionario successivo
+    # mai visitato, la coda di dettaglio mai raggiunta.
+    _concessionario(db_session, "0000114856")
+    _concessionario(db_session, "0000999999")
+    _annuncio_preesistente(db_session, "800009", "0000114856")
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/vecchio-annuncio-800009").mock(
+        side_effect=httpx.ConnectTimeout("timeout")
+    )
+    for geo in ("0000114856", "0000999999"):
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}?page=2").mock(
+            return_value=httpx.Response(200, text=VUOTA)
+        )
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}").mock(
+            return_value=httpx.Response(200, text=PAGINA)
+        )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    # Il secondo concessionario e' stato comunque visitato.
+    assert esito.concessionari == 2
+    # Non aver potuto guardare non e' una prova di assenza.
+    assert esito.spariti == 0
+    riga = db_session.get(SpoticarListing, "800009")
+    assert riga.status == "active"
+    assert riga.disappeared_at is None
+
+
+@respx.mock
+def test_un_errore_nel_ciclo_delle_sparizioni_non_ferma_il_giro(db_session, monkeypatch):
+    # La rete difensiva attorno al terzo ciclo. Oggi conferma_sparizione
+    # assorbe da sola blocchi ed errori di rete, quindi l'unico modo onesto di
+    # verificare l'isolamento e' iniettare il guasto: se un domani quella
+    # funzione smettesse di assorbire, il giro non deve tornare a morire.
+    _concessionario(db_session, "0000114856")
+    _concessionario(db_session, "0000999999")
+    _annuncio_preesistente(db_session, "800009", "0000114856")
+    db_session.commit()
+    _rotta_faccette()
+    for geo in ("0000114856", "0000999999"):
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}?page=2").mock(
+            return_value=httpx.Response(200, text=VUOTA)
+        )
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}").mock(
+            return_value=httpx.Response(200, text=PAGINA)
+        )
+
+    def esplode(client, url, ref):
+        raise httpx.ReadTimeout("guasto iniettato")
+
+    monkeypatch.setattr(run_manager, "conferma_sparizione", esplode)
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    assert esito.falliti == 1
+    # Il concessionario successivo e' stato comunque visitato.
+    assert esito.concessionari == 2
+    assert db_session.get(SpoticarListing, "800009").status == "active"
+
+
+@respx.mock
+def test_la_coda_di_dettaglio_conta_solo_gli_arricchiti_e_committa_a_blocchi(
+    db_session, monkeypatch
+):
+    # Due difetti nello stesso ciclo: `arricchiti` veniva incrementato anche
+    # per una pagina scartata come vuota (l'annuncio resta in coda, quindi il
+    # numero racconta un avanzamento che non c'e' stato), e il commit era uno
+    # solo dopo fino a 2.000 schede -- da una a quattro ore e mezza di
+    # transazione aperta, che su Postgres blocca l'orizzonte xmin dell'intero
+    # database e che un'interruzione butta via per intero.
+    monkeypatch.setattr(run_manager, "COMMIT_OGNI", 2)
+    _concessionario(db_session)
+    for i in range(5):
+        db_session.add(
+            SpoticarListing(
+                ref=f"90000{i}", url=f"/trova-veicoli-usati/auto-90000{i}",
+                dealer_geo_code="0000114856", status="active", detail_scraped=False,
+                first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+            )
+        )
+    db_session.commit()
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(500, text="salta la fase liste")
+    )
+    for i in range(5):
+        # Una scheda su cinque non restituisce nulla di riconoscibile.
+        testo = "<html><body>niente</body></html>" if i == 3 else DETTAGLIO
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-90000{i}").mock(
+            return_value=httpx.Response(200, text=testo)
+        )
+
+    commit_fatti = []
+    vero_commit = db_session.commit
+
+    def spia():
+        commit_fatti.append(1)
+        vero_commit()
+
+    monkeypatch.setattr(db_session, "commit", spia)
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA)
+
+    assert esito.arricchiti == 4, "una pagina vuota non e' un annuncio arricchito"
+    assert db_session.get(SpoticarListing, "900003").detail_scraped is False
+    # Con COMMIT_OGNI=2 su cinque schede: due commit intermedi piu' quello
+    # finale. Con un commit solo alla fine questo vale 1.
+    assert len(commit_fatti) >= 3

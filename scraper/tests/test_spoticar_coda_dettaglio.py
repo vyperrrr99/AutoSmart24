@@ -1,6 +1,6 @@
 import datetime as dt
 
-from autosmart24.db.models import SpoticarListing
+from autosmart24.db.models import SpoticarDealer, SpoticarListing
 from autosmart24.spoticar.dettaglio import SchedaDettaglio
 from autosmart24.spoticar.run_manager import annunci_da_arricchire, applica_dettaglio
 
@@ -122,3 +122,47 @@ def test_solo_lidentita_del_concessionario_non_marca_larricchimento_come_fatto(d
 
     assert db_session.get(SpoticarListing, "1202504156").detail_scraped is False
     assert annunci_da_arricchire(db_session) == ["1202504156"]
+
+
+def test_un_geo_code_sconosciuto_non_viene_scritto(db_session):
+    # dealer_geo_code e' una chiave esterna verso spoticar_dealers. Su
+    # Postgres un codice sconosciuto fa fallire l'INSERT e si porta dietro
+    # l'intero batch di dettagli del giro; su SQLite le chiavi esterne non
+    # sono applicate, quindi nessun test potrebbe accorgersene guardando il
+    # database. Il controllo deve stare nel codice, non nello schema.
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    arricchito = applica_dettaglio(
+        db_session,
+        "1202504156",
+        SchedaDettaglio(plate="AB123CD", dealer_geo_code="0000000000"),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    riga = db_session.get(SpoticarListing, "1202504156")
+    assert arricchito is True
+    assert riga.plate == "AB123CD"
+    assert riga.dealer_geo_code is None, "un geo code inesistente e' stato scritto"
+
+
+def test_un_geo_code_noto_viene_scritto(db_session):
+    db_session.add(
+        SpoticarDealer(
+            geo_code="0000114856", name="Spoticar Sesto", url="/c/x",
+            first_seen_at=ORA, last_seen_at=ORA, active=True,
+        )
+    )
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session,
+        "1202504156",
+        SchedaDettaglio(plate="AB123CD", dealer_geo_code="0000114856"),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    assert db_session.get(SpoticarListing, "1202504156").dealer_geo_code == "0000114856"
