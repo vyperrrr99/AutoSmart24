@@ -240,10 +240,20 @@ def test_la_passata_stretta_non_esce_dal_concessionario_mappato(db_session):
 
 def test_la_passata_stretta_non_riaccoppia_cio_che_e_gia_accoppiato(db_session):
     _prepara(db_session)
-    for n in range(3):
-        _coppia(db_session, n, km_as24=1000 + n, km_sp=1000 + n)
+    # Km distanziati apposta (non piu' i ravvicinati 1000+n): con quella
+    # spaziatura le tre coppie fondanti sono ambigue fra loro comunque, e il
+    # test tornerebbe 0 anche togliendo del tutto la protezione sul gia'
+    # accoppiato -- non proverebbe nulla. Qui invece sp0/as0 (idem sp1/as1,
+    # sp2/as2) sarebbe l'unico candidato compatibile per l'altro se la
+    # protezione mancasse, quindi il test si accorge davvero se sparisce.
+    for n, km in enumerate((1000, 5000, 9000)):
+        _coppia(db_session, n, km_as24=km, km_sp=km)
     db_session.commit()
     deduci_mappa_concessionari(db_session, soglia=3, ora=ORA)
     db_session.commit()
 
     assert passata_stretta(db_session, tolleranza_km=500, ora=ORA) == 0
+    # Nessuna riga in piu' per una coppia gia' accoppiata dalla passata larga.
+    assert db_session.query(SpoticarMatch).filter_by(
+        spoticar_ref="sp0", listing_id="as0"
+    ).count() == 1
