@@ -7,7 +7,45 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import SpoticarListing, SpoticarPriceHistory
+from autosmart24.spoticar.dettaglio import SchedaDettaglio
 from autosmart24.spoticar.lista import SchedaLista, separa_marca_modello
+
+# Quante schede di dettaglio si leggono al massimo in un giro.
+#
+# Alla prima esecuzione la coda contiene tutto lo stock (circa 16.200 auto):
+# senza tetto il primo giro durerebbe un giorno intero. Con 2.000 a giro
+# l'arretrato iniziale si smaltisce in circa otto notti, e da li' in poi la
+# coda contiene solo gli arrivi nuovi e il tetto non morde piu'.
+#
+# Va tarato misurando la durata del primo giro, come si e' fatto per
+# DETAIL_PAGES_PER_RUN su AutoScout24.
+DETTAGLIO_PER_GIRO = 2000
+
+
+def _dettaglio_vuoto(dettaglio: SchedaDettaglio) -> bool:
+    """Vero se la pagina non ha restituito nulla di riconoscibile.
+
+    Guarda tutti i campi che portano dati (non `ref`, che e' solo un
+    riscontro di quale annuncio si e' letto). co2_emissions_g_km e' trattato
+    a parte perche' 0 e' un valore legittimo per le elettriche: un controllo
+    che si limitasse a `any(...)` sui valori tratterebbe quello zero come
+    "assente" e scarterebbe una scheda che in realta' contiene un dato vero.
+    """
+    if dettaglio.co2_emissions_g_km is not None:
+        return False
+    altri_campi = (
+        dettaglio.plate,
+        dettaglio.vin_partial,
+        dettaglio.registration_date,
+        dettaglio.body_color,
+        dettaglio.origin,
+        dettaglio.equipment,
+        dettaglio.dealer_geo_code,
+        dettaglio.dealer_name,
+        dettaglio.dealer_city,
+        dettaglio.dealer_zip,
+    )
+    return not any(altri_campi)
 
 
 def _ultimo_prezzo_registrato(session: Session, ref: str) -> int | None:
@@ -105,3 +143,64 @@ def aggiorna_annunci(
                     cambiati += 1
 
     return nuovi, cambiati
+
+
+def annunci_da_arricchire(
+    session: Session, *, tetto: int = DETTAGLIO_PER_GIRO
+) -> list[str]:
+    """Le referenze in coda per la scheda di dettaglio, fino al tetto del giro.
+
+    Ordinate per prima comparsa cosi' lo smaltimento dell'arretrato iniziale
+    procede in ordine e non lascia indietro sempre le stesse code.
+    """
+    return list(
+        session.execute(
+            select(SpoticarListing.ref)
+            .where(
+                SpoticarListing.status == "active",
+                SpoticarListing.detail_scraped.is_(False),
+            )
+            .order_by(SpoticarListing.first_seen_at, SpoticarListing.ref)
+            .limit(tetto)
+        ).scalars()
+    )
+
+
+def applica_dettaglio(
+    session: Session,
+    ref: str,
+    dettaglio: SchedaDettaglio,
+    *,
+    ora: dt.datetime,
+) -> None:
+    """Scrive una scheda di dettaglio gia' estratta sull'annuncio corrispondente.
+
+    Se la pagina non ha restituito nulla di riconoscibile non si tocca
+    `detail_scraped`: altrimenti l'annuncio uscirebbe dalla coda per sempre
+    con i campi vuoti, ed e' esattamente cosi' che sul lato AutoScout24 2.356
+    auto sono rimaste per sempre non arricchite mentre il log segnava
+    "recupero completo" ogni giorno.
+    """
+    riga = session.get(SpoticarListing, ref)
+    if riga is None:
+        return
+
+    riga.last_checked_at = ora
+
+    if _dettaglio_vuoto(dettaglio):
+        return
+
+    riga.plate = dettaglio.plate or riga.plate
+    riga.vin_partial = dettaglio.vin_partial or riga.vin_partial
+    riga.registration_date = dettaglio.registration_date or riga.registration_date
+    riga.body_color = dettaglio.body_color or riga.body_color
+    # `or` non va bene qui: 0 g/km e' il valore reale delle elettriche e con
+    # `or` sparirebbe dietro al valore precedente (spesso None).
+    if dettaglio.co2_emissions_g_km is not None:
+        riga.co2_emissions_g_km = dettaglio.co2_emissions_g_km
+    riga.origin = dettaglio.origin or riga.origin
+    if dettaglio.equipment:
+        riga.equipment = dettaglio.equipment
+    if dettaglio.dealer_geo_code:
+        riga.dealer_geo_code = dettaglio.dealer_geo_code
+    riga.detail_scraped = True
