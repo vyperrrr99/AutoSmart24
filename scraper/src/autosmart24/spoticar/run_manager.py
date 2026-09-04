@@ -311,6 +311,7 @@ class RisultatoGiro:
     spariti: int = 0
     arricchiti: int = 0
     bloccati: int = 0
+    falliti: int = 0
 
 
 def esegui_giro(
@@ -376,6 +377,29 @@ def esegui_giro(
             esito.bloccati += 1
             session.rollback()
             continue
+        except (httpx.HTTPStatusError, httpx.TransportError):
+            # client.get() alza BlockedError solo su 403/429 (vedi
+            # http_client.py, BLOCK_STATUS_CODES): qualunque altro status
+            # diverso da 2xx (un 500, per esempio) alza invece
+            # httpx.HTTPStatusError, e un timeout o una connessione caduta
+            # alzano httpx.TransportError -- un fratello, non una
+            # sottoclasse, di HTTPStatusError, quindi va intercettato a
+            # parte. Senza questo ramo, uno solo di questi errori su UN
+            # concessionario risalirebbe fuori da esegui_giro e fermerebbe
+            # l'intero giro: ogni concessionario successivo mai visitato,
+            # la coda di dettaglio mai raggiunta -- esattamente il guasto
+            # che sul lato AutoScout24 e' costato sei scansioni di marca in
+            # due giorni, una da 28.394 annunci.
+            #
+            # Contatore separato da `bloccati`: un blocco (403/429, il sito
+            # ci ha riconosciuti) e un errore del server (500, un timeout)
+            # sono eventi diversi, e l'operatore che legge l'esito del giro
+            # deve poter distinguere quale dei due sta succedendo invece di
+            # vederli confusi in un solo numero.
+            logger.warning("Spoticar: errore sul concessionario %s", geo_code)
+            esito.falliti += 1
+            session.rollback()
+            continue
 
         esito.concessionari += 1
         for ref in candidati_spariti(session, geo_code, visti):
@@ -391,7 +415,7 @@ def esegui_giro(
             continue
         try:
             risposta = client.get(f"{BASE_URL}{riga.url}")
-        except (BlockedError, httpx.HTTPStatusError):
+        except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
             continue
         applica_dettaglio(session, ref, estrai_dettaglio(risposta.text), ora=ora)
         esito.arricchiti += 1

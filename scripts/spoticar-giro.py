@@ -71,6 +71,7 @@ print(json.dumps({
     "spariti": esito.spariti,
     "arricchiti": esito.arricchiti,
     "bloccati": esito.bloccati,
+    "falliti": esito.falliti,
     "match_larghi": larghi,
     "concessionari_mappati": mappati,
     "match_stretti": stretti,
