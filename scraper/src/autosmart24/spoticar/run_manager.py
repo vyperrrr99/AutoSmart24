@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
+from dataclasses import dataclass
 from typing import Iterable
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from autosmart24.db.models import SpoticarListing, SpoticarPriceHistory
+from autosmart24.db.models import SpoticarDealer, SpoticarListing, SpoticarPriceHistory
 from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
 from autosmart24.spoticar.client import BASE_URL
-from autosmart24.spoticar.dettaglio import SchedaDettaglio
-from autosmart24.spoticar.lista import SchedaLista, separa_marca_modello
+from autosmart24.spoticar.dettaglio import SchedaDettaglio, estrai_dettaglio
+from autosmart24.spoticar.lista import (
+    SchedaLista, estrai_marche, estrai_schede, separa_marca_modello,
+)
+
+logger = logging.getLogger(__name__)
+
+# Oltre questo numero di pagine per concessionario qualcosa non torna: il piu'
+# grande della rete ne ha poche decine. Serve a non restare in un ciclo se il
+# sito ripete la stessa pagina invece di finire.
+PAGINE_MASSIME_PER_CONCESSIONARIO = 60
 
 # Quante schede di dettaglio si leggono al massimo in un giro.
 #
@@ -289,3 +300,101 @@ def marca_sparito(session: Session, ref: str, *, ora: dt.datetime) -> None:
     riga.status = "disappeared"
     riga.disappeared_at = ora
     riga.last_checked_at = ora
+
+
+@dataclass
+class RisultatoGiro:
+    concessionari: int = 0
+    pagine: int = 0
+    nuovi: int = 0
+    prezzi_cambiati: int = 0
+    spariti: int = 0
+    arricchiti: int = 0
+    bloccati: int = 0
+
+
+def esegui_giro(
+    session: Session,
+    client: RateLimitedClient,
+    *,
+    ora: dt.datetime,
+    tetto_dettaglio: int = DETTAGLIO_PER_GIRO,
+) -> RisultatoGiro:
+    """Un giro completo: liste, sparizioni, coda di dettaglio.
+
+    L'ordine e' voluto: le liste popolano/aggiornano gli annunci, la ricerca
+    degli spariti per concessionario legge lo stato appena scritto per quel
+    giro, e la coda di dettaglio (che pesca da tutta la tabella, non da un
+    concessionario) chiude il giro perche' non dipende da un ordine fra
+    concessionari.
+    """
+    esito = RisultatoGiro()
+    marche: list[str] = []
+
+    concessionari = list(
+        session.execute(
+            select(SpoticarDealer.geo_code).where(SpoticarDealer.active.is_(True))
+        ).scalars()
+    )
+
+    for geo_code in concessionari:
+        # Azzerato a ogni concessionario: se sopravvivesse al giro successivo,
+        # gli annunci del concessionario precedente sembrerebbero "visti"
+        # anche per quello nuovo, e candidati_spariti (che filtra per
+        # geo_code) non ne risentirebbe -- ma e' comunque lo stato sbagliato
+        # da portarsi dietro, ed e' piu' facile sbagliare un domani se resta
+        # in giro.
+        visti: set[str] = set()
+        try:
+            for pagina in range(1, PAGINE_MASSIME_PER_CONCESSIONARIO + 1):
+                url = f"{BASE_URL}/trova-veicoli-usati/{geo_code}"
+                if pagina > 1:
+                    url = f"{url}?page={pagina}"
+                risposta = client.get(url)
+                esito.pagine += 1
+                # L'elenco delle marche serve a separare marca e modello nel
+                # titolo. Si prende dalla prima pagina utile del giro: e' lo
+                # stesso per tutto il sito.
+                if not marche:
+                    marche = [m for m in estrai_marche(risposta.text) if m.isupper()]
+                schede = estrai_schede(risposta.text)
+                if not schede:
+                    break
+                nuovi, cambiati = aggiorna_annunci(
+                    session, schede, geo_code, marche, ora=ora
+                )
+                esito.nuovi += nuovi
+                esito.prezzi_cambiati += cambiati
+                visti.update(s.ref for s in schede)
+        except BlockedError:
+            # Un blocco su un concessionario non deve costare gli altri: si
+            # registra e si prosegue. Gli annunci non visti restano attivi,
+            # perche' non averli letti non e' una prova che siano spariti --
+            # per questo si esce prima di arrivare a candidati_spariti qui
+            # sotto, che per questo concessionario non viene proprio chiamato.
+            logger.warning("Spoticar: bloccati sul concessionario %s", geo_code)
+            esito.bloccati += 1
+            session.rollback()
+            continue
+
+        esito.concessionari += 1
+        for ref in candidati_spariti(session, geo_code, visti):
+            riga = session.get(SpoticarListing, ref)
+            if riga and conferma_sparizione(client, riga.url, ref):
+                marca_sparito(session, ref, ora=ora)
+                esito.spariti += 1
+        session.commit()
+
+    for ref in annunci_da_arricchire(session, tetto=tetto_dettaglio):
+        riga = session.get(SpoticarListing, ref)
+        if riga is None:
+            continue
+        try:
+            risposta = client.get(f"{BASE_URL}{riga.url}")
+        except (BlockedError, httpx.HTTPStatusError):
+            continue
+        applica_dettaglio(session, ref, estrai_dettaglio(risposta.text), ora=ora)
+        esito.arricchiti += 1
+    session.commit()
+
+    return esito
