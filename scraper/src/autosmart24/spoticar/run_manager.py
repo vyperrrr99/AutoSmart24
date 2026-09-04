@@ -37,15 +37,10 @@ def aggiorna_annunci(
     for scheda in schede:
         brand, model = separa_marca_modello(scheda.titolo, marche)
         riga = session.get(SpoticarListing, scheda.ref)
+        e_nuovo = riga is None
 
-        if riga is None:
-            riga = SpoticarListing(
-                ref=scheda.ref,
-                first_seen_at=ora,
-                detail_scraped=False,
-            )
-            session.add(riga)
-            nuovi += 1
+        if e_nuovo:
+            riga = SpoticarListing(ref=scheda.ref, first_seen_at=ora, detail_scraped=False)
 
         riga.vo_id = scheda.vo_id
         riga.url = scheda.url
@@ -64,6 +59,25 @@ def aggiorna_annunci(
         riga.status = "active"
         riga.disappeared_at = None
 
+        if e_nuovo:
+            # I campi NOT NULL (url compreso) vanno assegnati prima di questo
+            # add()+flush(): un insert con url ancora a None fallirebbe subito
+            # sul vincolo NOT NULL, quindi la riga si aggiunge alla sessione
+            # solo a oggetto completo.
+            session.add(riga)
+            # autoflush e' disattivato per questa sessione (db/session.py:46),
+            # quindi senza questo flush la riga appena aggiunta resta
+            # invisibile sia a session.get sia a una SELECT grezza. Non e' un
+            # dettaglio accademico: aggiorna_annunci si chiama una volta per
+            # pagina e il chiamante fa commit una volta per concessionario, a
+            # fine giro. Se lo stesso annuncio compare su due pagine dello
+            # stesso giro, la seconda chiamata ritroverebbe riga=None e
+            # tenterebbe un secondo INSERT con la stessa chiave primaria: al
+            # commit va in IntegrityError e l'intero giro del concessionario
+            # si pianta.
+            session.flush()
+            nuovi += 1
+
         if scheda.price is not None:
             precedente = riga.price
             riga.price = scheda.price
@@ -77,6 +91,16 @@ def aggiorna_annunci(
                         ref=scheda.ref, price=scheda.price, recorded_at=ora
                     )
                 )
+                # Stesso motivo del flush sopra: senza questo,
+                # _ultimo_prezzo_registrato di una chiamata successiva nello
+                # stesso giro non vede la riga di storico appena aggiunta (la
+                # sua SELECT grezza non passa dall'identity map), continua a
+                # leggere l'ultimo prezzo committato e riscrive una riga
+                # identica -- il difetto delle righe doppie di price_history
+                # che questo modulo esiste per evitare, qui riprodotto fra due
+                # pagine dello stesso concessionario invece che fra due
+                # percorsi di codice.
+                session.flush()
                 if precedente is not None and precedente != scheda.price:
                     cambiati += 1
 

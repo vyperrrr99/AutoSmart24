@@ -93,3 +93,36 @@ def test_un_annuncio_ricomparso_torna_attivo(db_session):
     riga = db_session.get(SpoticarListing, "1202504156")
     assert riga.status == "active"
     assert riga.disappeared_at is None
+
+
+def test_un_annuncio_nuovo_su_due_pagine_dello_stesso_giro_non_duplica_la_riga(db_session):
+    # aggiorna_annunci si chiama una volta per pagina di lista, e il chiamante
+    # fa commit() una volta per concessionario, dopo tutte le sue pagine: piu'
+    # chiamate condividono quindi la stessa sessione senza commit fra loro. Se
+    # lo stesso annuncio compare su due pagine del giro (instabilita' di
+    # paginazione), la seconda chiamata deve vedere la riga che la prima ha
+    # appena aggiunto, non provare a inserirla una seconda volta.
+    aggiorna_annunci(db_session, [_scheda()], "0000114856", MARCHE, ora=ORA)
+    aggiorna_annunci(db_session, [_scheda()], "0000114856", MARCHE, ora=ORA)
+    db_session.commit()  # non deve sollevare IntegrityError sulla chiave primaria
+
+    assert db_session.query(SpoticarListing).count() == 1
+    assert db_session.query(SpoticarPriceHistory).count() == 1
+
+
+def test_un_prezzo_cambiato_su_due_pagine_dello_stesso_giro_non_duplica_la_storia(db_session):
+    # Stesso scenario del test precedente ma sul prezzo: se l'annuncio con il
+    # prezzo gia' cambiato compare su due pagine dello stesso giro, la seconda
+    # chiamata deve vedere la riga di storico che la prima ha appena
+    # aggiunto (non ancora committata) e non scriverne una seconda identica --
+    # e' esattamente il difetto delle righe duplicate di AutoScout24, qui per
+    # una via diversa da quella che il commento originale copriva.
+    aggiorna_annunci(db_session, [_scheda(price=12900)], "0000114856", MARCHE, ora=ORA)
+    db_session.commit()
+
+    aggiorna_annunci(db_session, [_scheda(price=12400)], "0000114856", MARCHE, ora=POI)
+    aggiorna_annunci(db_session, [_scheda(price=12400)], "0000114856", MARCHE, ora=POI)
+    db_session.commit()
+
+    prezzi = [r.price for r in db_session.query(SpoticarPriceHistory).order_by(SpoticarPriceHistory.id)]
+    assert prezzi == [12900, 12400]
