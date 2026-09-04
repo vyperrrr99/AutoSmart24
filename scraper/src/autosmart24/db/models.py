@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import (
+    Boolean, Date, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import JSON
@@ -257,6 +259,13 @@ class SpoticarListing(Base):
 
     plate: Mapped[str | None] = mapped_column(String(16), nullable=True)
     vin_partial: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Non e' un doppione di `first_registration` qui sopra: quella e' il mese
+    # dichiarato nella scheda di lista ("05-2024"), normalizzato al primo del
+    # mese perche' il giorno il sito non lo pubblica li'. Questa e' la data
+    # esatta, giorno compreso, che compare solo nella scheda di dettaglio. Il
+    # confronto con AutoScout24 usa `first_registration` (l'altro sito da'
+    # anch'esso il mese); `registration_date` serve a distinguere due auto
+    # altrimenti identiche, non a fare da chiave.
     registration_date: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
     body_color: Mapped[str | None] = mapped_column(String(64), nullable=True)
     co2_emissions_g_km: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -290,6 +299,16 @@ class SpoticarMatch(Base):
     """
 
     __tablename__ = "spoticar_matches"
+    # Una coppia (annuncio Spoticar, annuncio AutoScout24) puo' comparire una
+    # volta sola. Non basta a garantire l'invariante vero -- "al massimo un
+    # accoppiamento attivo per ogni ref e per ogni listing_id", che vive nel
+    # codice di accoppiamento.py perche' dipende da broken_at -- ma chiude per
+    # sempre la classe di difetti in cui la stessa coppia viene scritta due
+    # volte: se un domani ricapita, il commit esplode invece di raddoppiare in
+    # silenzio ogni differenza di prezzo che riguarda quell'auto.
+    __table_args__ = (
+        UniqueConstraint("spoticar_ref", "listing_id", name="uq_spoticar_matches_coppia"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     spoticar_ref: Mapped[str] = mapped_column(

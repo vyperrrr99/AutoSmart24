@@ -95,6 +95,14 @@ def upgrade() -> None:
         sa.Column("first_matched_at", sa.DateTime(), nullable=False),
         sa.Column("last_confirmed_at", sa.DateTime(), nullable=False),
         sa.Column("broken_at", sa.DateTime(), nullable=True),
+        # Vedi models.py: non garantisce l'invariante "un solo accoppiamento
+        # attivo per lato" (dipende da broken_at, quindi vive nel codice), ma
+        # impedisce per sempre che la stessa coppia venga scritta due volte.
+        # La tabella nasce vuota con questa migrazione: e' l'unico momento in
+        # cui il vincolo si installa senza dover prima ripulire nulla.
+        sa.UniqueConstraint(
+            "spoticar_ref", "listing_id", name="uq_spoticar_matches_coppia"
+        ),
     )
     op.create_index("ix_spoticar_matches_spoticar_ref", "spoticar_matches", ["spoticar_ref"])
     op.create_index("ix_spoticar_matches_listing_id", "spoticar_matches", ["listing_id"])

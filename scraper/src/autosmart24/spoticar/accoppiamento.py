@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 import unicodedata
 from collections import defaultdict
+from typing import Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,6 +13,8 @@ from sqlalchemy.orm import Session
 from autosmart24.db.models import (
     Listing, SpoticarDealerMap, SpoticarListing, SpoticarMatch,
 )
+
+logger = logging.getLogger(__name__)
 
 _NON_ALFANUM = re.compile(r"[^a-z0-9]+")
 
@@ -59,6 +63,68 @@ def _chiave(brand, model, first_registration, mileage_km):
     )
 
 
+# L'invariante che tiene in piedi tutto il confronto dei prezzi: al massimo un
+# accoppiamento non rotto per ogni `spoticar_ref` e al massimo uno per ogni
+# `listing_id`. Se un'auto Spoticar resta legata a due auto AutoScout24 diverse,
+# ogni query sui differenziali la conta due volte e riporta uno scarto contro
+# un'auto che non e' quella -- cioe' inventa una differenza di prezzo che non
+# esiste, il difetto peggiore possibile per questo sottosistema.
+#
+# I due indici si costruiscono una volta sola dagli accoppiamenti gia' a
+# database e si aggiornano in memoria: cosi' il controllo costa nulla per
+# coppia, invece di una SELECT per ogni inserimento.
+
+
+def _indicizza_attivi(
+    matches: Iterable[SpoticarMatch],
+) -> tuple[dict[str, list[SpoticarMatch]], dict[str, list[SpoticarMatch]]]:
+    per_ref: dict[str, list[SpoticarMatch]] = defaultdict(list)
+    per_listing: dict[str, list[SpoticarMatch]] = defaultdict(list)
+    for m in matches:
+        if m.broken_at is None:
+            per_ref[m.spoticar_ref].append(m)
+            per_listing[m.listing_id].append(m)
+    return per_ref, per_listing
+
+
+def _registra_attivo(per_ref, per_listing, match: SpoticarMatch) -> None:
+    if match not in per_ref[match.spoticar_ref]:
+        per_ref[match.spoticar_ref].append(match)
+    if match not in per_listing[match.listing_id]:
+        per_listing[match.listing_id].append(match)
+
+
+def _rompi_contraddizioni(
+    per_ref, per_listing, *, spoticar_ref: str, listing_id: str, ora: dt.datetime
+) -> int:
+    """Marca `broken_at` su ogni accoppiamento attivo che contraddice questa coppia.
+
+    Contraddice chi tiene occupato uno dei due lati puntando a un partner
+    diverso. La coppia nuova vince perche' e' quella che l'evidenza appena
+    raccolta sostiene -- lo stesso ragionamento per cui una riga "stretta"
+    viene promossa a "larga" quando la chiave esatta torna: la prova piu'
+    forte sostituisce quella piu' debole, non le si affianca.
+    """
+    rotti = 0
+    # Una stessa riga puo' comparire in tutte e due le liste (stesso ref e
+    # stesso listing_id): il controllo su broken_at la salta la seconda volta.
+    for m in list(per_ref.get(spoticar_ref, ())) + list(per_listing.get(listing_id, ())):
+        if m.broken_at is not None:
+            continue
+        if m.spoticar_ref == spoticar_ref and m.listing_id == listing_id:
+            continue
+        m.broken_at = ora
+        # Un accoppiamento rotto e' un evento vero, non rumore: chi guarda i
+        # differenziali deve poter risalire a quale coppia e' stata sostituita
+        # e da cosa.
+        logger.warning(
+            "Spoticar: rotto l'accoppiamento %s<->%s (metodo %s), sostituito da %s<->%s",
+            m.spoticar_ref, m.listing_id, m.method, spoticar_ref, listing_id,
+        )
+        rotti += 1
+    return rotti
+
+
 def passata_larga(session: Session, *, ora: dt.datetime) -> int:
     """Accoppia ignorando il venditore, su marca+modello+mese+km esatto.
 
@@ -91,13 +157,18 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
     # Indicizzato su tutti i method, non solo "larga": la passata stretta
     # (task 10) puo' aver gia' accoppiato la stessa coppia con una tolleranza
     # sul km. Filtrare qui su method=="larga" farebbe nascere una seconda riga
-    # per la stessa coppia non appena i due km tornassero in accordo esatto --
-    # SpoticarMatch non ha un vincolo di unicita' su (spoticar_ref,
-    # listing_id) che lo impedirebbe a livello di database.
-    esistenti = {
-        (m.spoticar_ref, m.listing_id): m
-        for m in session.execute(select(SpoticarMatch)).scalars()
-    }
+    # per la stessa coppia non appena i due km tornassero in accordo esatto:
+    # oggi il vincolo di unicita' su (spoticar_ref, listing_id) lo farebbe
+    # esplodere al commit, il che e' meglio di scriverlo ma resta un giro
+    # perso -- il posto dove non farlo succedere e' qui.
+    tutti = list(session.execute(select(SpoticarMatch)).scalars())
+    esistenti = {(m.spoticar_ref, m.listing_id): m for m in tutti}
+    # Indicizzare per lato, e non solo per coppia, e' cio' che chiude il buco:
+    # la chiave (spoticar_ref, listing_id) da sola non si accorge che quel ref
+    # -- o quel listing_id -- e' gia' legato a un partner *diverso*. Senza
+    # questo, una passata larga che trova per sp1 la chiave esatta di as2
+    # mentre sp1 era gia' accoppiato ad as1 lascia due righe attive per sp1.
+    attivi_per_ref, attivi_per_listing = _indicizza_attivi(tutti)
 
     nuovi = 0
     for k, ref_list in per_chiave_sp.items():
@@ -106,6 +177,10 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
         if len(ref_list) != 1 or len(id_list) != 1:
             continue
         ref, listing_id = ref_list[0], id_list[0]
+        _rompi_contraddizioni(
+            attivi_per_ref, attivi_per_listing,
+            spoticar_ref=ref, listing_id=listing_id, ora=ora,
+        )
         esistente = esistenti.get((ref, listing_id))
         if esistente is not None:
             esistente.last_confirmed_at = ora
@@ -116,14 +191,15 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
                 # restare marcata come stretta, e non genera una riga in piu'.
                 esistente.method = "larga"
                 esistente.confidence = CONFIDENZA_LARGA
+            _registra_attivo(attivi_per_ref, attivi_per_listing, esistente)
             continue
-        session.add(
-            SpoticarMatch(
-                spoticar_ref=ref, listing_id=listing_id,
-                method="larga", confidence=CONFIDENZA_LARGA,
-                first_matched_at=ora, last_confirmed_at=ora,
-            )
+        nuovo = SpoticarMatch(
+            spoticar_ref=ref, listing_id=listing_id,
+            method="larga", confidence=CONFIDENZA_LARGA,
+            first_matched_at=ora, last_confirmed_at=ora,
         )
+        session.add(nuovo)
+        _registra_attivo(attivi_per_ref, attivi_per_listing, nuovo)
         nuovi += 1
 
     # La sessione e' costruita con autoflush=False (vedi db/session.py):

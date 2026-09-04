@@ -1,7 +1,13 @@
 import datetime as dt
 
 from autosmart24.db.models import Listing, SpoticarListing, SpoticarMatch
-from autosmart24.spoticar.accoppiamento import CONFIDENZA_LARGA, normalizza, passata_larga
+from autosmart24.spoticar.accoppiamento import (
+    CONFIDENZA_LARGA,
+    _indicizza_attivi,
+    _rompi_contraddizioni,
+    normalizza,
+    passata_larga,
+)
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
 
@@ -133,3 +139,102 @@ def test_una_coppia_gia_stretta_viene_promossa_a_larga(db_session):
     assert m.first_matched_at == prima
     assert m.last_confirmed_at == ORA
 
+
+
+def test_la_larga_rompe_il_vecchio_accoppiamento_dello_stesso_annuncio_spoticar(db_session):
+    # Il difetto che questo test copre: l'indice degli accoppiamenti esistenti
+    # e' su (spoticar_ref, listing_id), quindi non si accorge che "111" e' gia'
+    # legato a un'altra auto. Senza il controllo per lato, "111" resta attivo
+    # verso "aaa" E verso "bbb": ogni query sui differenziali lo conta due
+    # volte e riporta uno scarto contro un'auto che non e' quella.
+    _as24(db_session, "aaa", "Citroen", "C3", dt.date(2025, 5, 1), 2865)
+    _as24(db_session, "bbb", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _spoticar(db_session, "111", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    prima = ORA - dt.timedelta(days=3)
+    db_session.add(
+        SpoticarMatch(
+            spoticar_ref="111", listing_id="aaa", method="stretta", confidence=0.7,
+            first_matched_at=prima, last_confirmed_at=prima,
+        )
+    )
+    db_session.commit()
+
+    # La chiave esatta di "111" individua "bbb", e uno soltanto per lato.
+    assert passata_larga(db_session, ora=ORA) == 1
+    db_session.commit()
+
+    attivi = (
+        db_session.query(SpoticarMatch)
+        .filter_by(spoticar_ref="111", broken_at=None)
+        .all()
+    )
+    assert len(attivi) == 1
+    assert attivi[0].listing_id == "bbb"
+    vecchio = (
+        db_session.query(SpoticarMatch)
+        .filter_by(spoticar_ref="111", listing_id="aaa")
+        .one()
+    )
+    assert vecchio.broken_at == ORA
+
+
+def test_la_larga_rompe_il_vecchio_accoppiamento_della_stessa_auto_autoscout(db_session):
+    # Simmetrico del precedente, sull'altro lato: e' "aaa" a essere gia'
+    # occupata, da un annuncio Spoticar che la chiave esatta non sostiene piu'.
+    _as24(db_session, "aaa", "Citroen", "C3", dt.date(2025, 5, 1), 2865)
+    _spoticar(db_session, "111", "Citroen", "C3", dt.date(2025, 5, 1), 9999)
+    _spoticar(db_session, "222", "Citroen", "C3", dt.date(2025, 5, 1), 2865)
+    prima = ORA - dt.timedelta(days=3)
+    db_session.add(
+        SpoticarMatch(
+            spoticar_ref="111", listing_id="aaa", method="stretta", confidence=0.7,
+            first_matched_at=prima, last_confirmed_at=prima,
+        )
+    )
+    db_session.commit()
+
+    assert passata_larga(db_session, ora=ORA) == 1
+    db_session.commit()
+
+    attivi = (
+        db_session.query(SpoticarMatch).filter_by(listing_id="aaa", broken_at=None).all()
+    )
+    assert len(attivi) == 1
+    assert attivi[0].spoticar_ref == "222"
+    assert (
+        db_session.query(SpoticarMatch)
+        .filter_by(spoticar_ref="111", listing_id="aaa")
+        .one()
+        .broken_at
+        == ORA
+    )
+
+
+def test_rompi_contraddizioni_lascia_stare_la_coppia_che_sta_confermando(db_session):
+    # Il guardiano dell'invariante preso da solo: rompe chi occupa uno dei due
+    # lati con un partner diverso, e NON rompe la riga della coppia stessa --
+    # altrimenti ogni conferma si spegnerebbe da sola. La passata stretta lo
+    # chiama in un punto che il filtro sui candidati rende oggi irraggiungibile,
+    # quindi l'unico modo onesto di coprirlo e' chiamarlo direttamente.
+    stessa = SpoticarMatch(
+        spoticar_ref="111", listing_id="aaa", method="larga", confidence=0.9,
+        first_matched_at=ORA, last_confirmed_at=ORA,
+    )
+    altro_lato_sp = SpoticarMatch(
+        spoticar_ref="111", listing_id="zzz", method="stretta", confidence=0.7,
+        first_matched_at=ORA, last_confirmed_at=ORA,
+    )
+    altro_lato_as = SpoticarMatch(
+        spoticar_ref="999", listing_id="aaa", method="stretta", confidence=0.7,
+        first_matched_at=ORA, last_confirmed_at=ORA,
+    )
+    per_ref, per_listing = _indicizza_attivi([stessa, altro_lato_sp, altro_lato_as])
+
+    rotti = _rompi_contraddizioni(
+        per_ref, per_listing, spoticar_ref="111", listing_id="aaa", ora=ORA
+    )
+
+    assert rotti == 2
+    assert stessa.broken_at is None
+    assert altro_lato_sp.broken_at == ORA
+    assert altro_lato_as.broken_at == ORA
