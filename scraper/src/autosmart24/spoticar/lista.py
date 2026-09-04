@@ -133,7 +133,20 @@ def estrai_marche(html: str) -> dict[str, int]:
     Il sito le pubblica tutte nello stesso formato senza distinguere il gruppo
     di appartenenza; chi chiama filtra per cio' che gli serve.
     """
-    return {etichetta: int(n) for etichetta, n in _FACCETTA.findall(html)}
+    marche: dict[str, int] = {}
+    for etichetta, n in _FACCETTA.findall(html):
+        conteggio = int(n)
+        # La stessa etichetta puo' comparire in piu' gruppi di faccette: "2008"
+        # e' sia la sigla del modello Peugeot 2008 sia, altrove nella pagina,
+        # il conteggio di un sotto-filtro che la ripete con un numero minore;
+        # "MINI" e' il brand (57) e anche un suo modello interno (34). Il
+        # conteggio maggiore appartiene sempre al gruppo piu' inclusivo (il
+        # totale), quello minore e' un suo sottoinsieme: si tiene il massimo
+        # invece dell'ultimo trovato, che dipenderebbe solo dall'ordine
+        # arbitrario con cui il sito rende i gruppi in pagina.
+        if etichetta not in marche or conteggio > marche[etichetta]:
+            marche[etichetta] = conteggio
+    return marche
 
 
 def separa_marca_modello(titolo: str, marche: Iterable[str]) -> tuple[str, str]:

@@ -83,3 +83,15 @@ def test_separa_marca_modello_con_marca_sconosciuta():
     # Una marca nuova non deve far esplodere il giro: si tiene tutto come
     # marca e modello vuoto, e l'anomalia resta visibile nei dati.
     assert separa_marca_modello("Fantasia XY", ["RENAULT"]) == ("Fantasia XY", "")
+
+
+def test_etichetta_duplicata_tiene_il_conteggio_maggiore():
+    # "2008" compare due volte nella fixture: 802 come modello Peugeot, 37
+    # come conteggio di un sotto-filtro che ripete la stessa etichetta. Con
+    # un dict comprehension "ultimo vince" (il bug corretto in questo round)
+    # il risultato dipenderebbe dall'ordine di rendering della pagina e qui
+    # varrebbe 37; il conteggio maggiore e' quello del gruppo piu' inclusivo
+    # e va preservato.
+    marche = estrai_marche(_lista())
+    assert marche["2008"] == 802
+    assert marche["MINI"] == 57
