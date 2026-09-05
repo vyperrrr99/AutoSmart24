@@ -103,6 +103,7 @@ print(json.dumps({
     "spariti": esito.spariti,
     "arricchiti": esito.arricchiti,
     "bloccati": esito.bloccati,
+    "senza_filtro": esito.senza_filtro,
     "falliti": esito.falliti,
     "giro_interrotto_da_blocchi": esito.interrotto_da_blocchi,
     "match_larghi": larghi,

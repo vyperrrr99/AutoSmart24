@@ -248,7 +248,7 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio, *, geo_scrivibile: bool) -> boo
 
 def _marche_del_giro(
     client: ClientSpoticar, breaker: InterruttoreBlocchi
-) -> list[str]:
+) -> tuple[list[str], int | None]:
     """L'elenco delle marche dichiarate dalla ricerca globale, una volta a giro.
 
     Restituisce una lista vuota se la pagina non si e' potuta leggere O se il
@@ -272,12 +272,12 @@ def _marche_del_giro(
         logger.warning("Spoticar: pannello delle faccette bloccato (403/429)")
         if breaker.registra_blocco():
             _segnala_apertura_interruttore(breaker, "sul pannello delle faccette")
-        return []
+        return [], None
     except (httpx.HTTPStatusError, httpx.TransportError):
         # Un 500 o un timeout non e' un blocco: l'interruttore resta dov'era,
         # com'e' gia' per gli altri due cicli di questa funzione.
         logger.warning("Spoticar: pannello delle faccette non raggiungibile")
-        return []
+        return [], None
     breaker.registra_successo()
     marche = estrai_marche_dichiarate(risposta.text)
     if len(marche) < MARCHE_MINIME:
@@ -286,8 +286,8 @@ def _marche_del_giro(
             "delle %d minime: trattato come illeggibile",
             len(marche), MARCHE_MINIME,
         )
-        return []
-    return marche
+        return [], None
+    return marche, estrai_conteggio(risposta.text)
 
 
 def _url_assoluto(url: str) -> str:
@@ -662,6 +662,11 @@ class RisultatoGiro:
     # confusione ("recupero completo" nel log mentre 2.356 auto restavano non
     # arricchite) gia' costata cara lato AutoScout24, qui raggiunta da
     # un'altra porta.
+    # Concessionari la cui pagina non risultava filtrata: intestata a loro ma
+    # con il catalogo nazionale dentro. Vanno contati, non nascosti: se un
+    # giorno diventassero molti vorrebbe dire che il sito ha cambiato il
+    # significato di quell'indirizzo, e la copertura crollerebbe in silenzio.
+    senza_filtro: int = 0
     concessionari_totali_attivi: int = 0
     concessionari_selezionati: int = 0
     concessionari_rimanenti: int = 0
@@ -720,7 +725,7 @@ def esegui_giro(
     # separazione per tutti e 690 -- `brand` diventa il titolo intero e
     # `model` resta vuoto, e quell'auto non si accoppia su nessuna delle due
     # passate.
-    marche = _marche_del_giro(client, breaker)
+    marche, totale_sito = _marche_del_giro(client, breaker)
     if breaker.scattato:
         # Il pannello ha appena fatto scattare l'interruttore (magari
         # sommandosi a un blocco sulla sitemap, che condivide lo stesso
@@ -802,6 +807,32 @@ def esegui_giro(
                 esito.pagine += 1
                 if pagina == 1:
                     dichiarate = estrai_conteggio(risposta.text)
+                    # Alcuni concessionari -- verosimilmente quelli senza
+                    # stock proprio -- rendono una pagina intestata a loro che
+                    # elenca pero' il catalogo nazionale. Misurato il
+                    # 05/09/2026: DS STORE AREZZO (0000060183) dichiara 16.462
+                    # auto, DS STORE BRESCIA (0000051310) ne dichiara 5. Senza
+                    # questa guardia leggevamo 60 pagine (il tetto) e
+                    # attribuivamo 712 auto altrui a quel venditore: un errore
+                    # di dato, non solo di tempo.
+                    #
+                    # Il confronto e' con il totale del sito e non con una
+                    # soglia inventata: il concessionario piu' grande della
+                    # rete ne ha 66, cioe' lo 0,4% del totale, quindi
+                    # qualunque pagina che ne dichiari meta' non e' filtrata.
+                    if (
+                        dichiarate is not None
+                        and totale_sito is not None
+                        and dichiarate >= totale_sito // 2
+                    ):
+                        logger.warning(
+                            "Spoticar: il concessionario %s dichiara %d auto "
+                            "su %d del sito: pagina non filtrata, saltato",
+                            geo_code, dichiarate, totale_sito,
+                        )
+                        esito.senza_filtro += 1
+                        schede = []
+                        break
                     if dichiarate is not None:
                         pagine_da_leggere = min(
                             PAGINE_MASSIME_PER_CONCESSIONARIO,

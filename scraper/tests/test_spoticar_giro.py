@@ -64,9 +64,14 @@ def _faccetta(etichetta, gruppo="brand"):
     )
 
 
-def _pannello(marche):
+def _pannello(marche, totale=16198):
+    # Il pannello vero dichiara anche il totale del sito (misurato il
+    # 05/09/2026: 16.198). Serve alla guardia sulle pagine non filtrate: senza
+    # totale quella guardia si disattiva, prudentemente, e un test che non lo
+    # dichiarasse la lascerebbe non verificata.
     return (
         "<html><body>"
+        + f'<script>{{"count":{totale}}}</script>'
         + "".join(_faccetta(m) for m in marche)
         + _faccetta("CLIO", "model")
         + "</body></html>"
@@ -189,6 +194,34 @@ def test_una_pagina_ripetuta_non_fa_macinare_il_ciclo(db_session):
     # Due: la prima porta le schede, la seconda le ripete e fa uscire. Non 60.
     assert esito.pagine == 2, "il ciclo deve accorgersi che la pagina si ripete"
     assert esito.nuovi == 1
+
+
+@respx.mock
+def test_una_pagina_non_filtrata_viene_saltata(db_session):
+    # Misurato il 05/09/2026: la pagina di DS STORE AREZZO (0000060183) porta
+    # il nome del concessionario ma dichiara 16.462 auto -- il catalogo
+    # nazionale -- mentre DS STORE BRESCIA ne dichiara 5. Verosimilmente
+    # succede ai concessionari senza stock proprio.
+    #
+    # Senza guardia leggevamo 60 pagine (il tetto) e attribuivamo 712 auto
+    # altrui a quel venditore: non lentezza, dati sbagliati. Il confronto e'
+    # con il totale del sito e non con una soglia inventata -- il
+    # concessionario piu' grande della rete ha 66 auto, lo 0,4% del totale.
+    _concessionario(db_session)
+    db_session.commit()
+    _rotta_faccette()
+    non_filtrata = PAGINA.replace('"count":2', '"count":16462')
+    respx.get(url__regex=rf"{BASE_URL}/trova-veicoli-usati/0000114856.*").mock(
+        return_value=httpx.Response(200, text=non_filtrata)
+    )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    assert esito.senza_filtro == 1
+    assert esito.nuovi == 0, "nessuna auto altrui attribuita a questo concessionario"
+    assert esito.pagine == 1, "una pagina sola: ci si accorge subito e si passa oltre"
+    assert db_session.query(SpoticarListing).count() == 0
 
 
 @respx.mock
