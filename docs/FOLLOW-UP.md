@@ -170,6 +170,33 @@ Non si fa: falsificazione dell'impronta TLS (la misura dice che httpx in HTTP/2
 passa, quindi non e' li' che ci discriminano) e browser headless (servirebbe se
 ci fosse `_abck` da validare, e non c'e').
 
+### Arricchimento Spoticar: solo per le auto che AutoScout24 non ha
+
+Deciso il 06/09/2026 dall'utente, e la ragione e' che il dato sarebbe
+duplicato. Per un'auto accoppiata, dotazioni, colore, data esatta e
+alimentazione li abbiamo gia' dal lato AutoScout24, che li raccoglie da
+sempre: scaricare la scheda Spoticar per riottenerli costa una richiesta e non
+aggiunge nulla. Serve invece per le auto che su AutoScout24 non ci sono -- fra
+il 39% e il 65% dello stock secondo la misura del 05/09 -- dove la scheda
+Spoticar e' l'unica fonte.
+
+Il costo che si evita non e' piccolo: 13.000 auto a circa 10 secondi l'una
+sono oltre trenta ore di richieste.
+
+**Per la prima fase l'arricchimento e' sospeso del tutto** (`SPOTICAR_TETTO_DETTAGLIO=0`).
+Il codice resta: la coda, il tetto, la guardia sul dettaglio vuoto e i test.
+Si riaccendera' quando si sapra' a cosa serve davvero -- la domanda aperta e'
+se targa e dotazioni Spoticar aggiungano qualcosa all'analisi, o se il
+confronto si regga interamente su prezzo, chilometraggio e immatricolazione,
+che arrivano tutti dalle liste.
+
+**Quando si riaccendera'**, `annunci_da_arricchire` va cambiata: oggi seleziona
+qualunque annuncio attivo non ancora arricchito, e dovra' invece escludere
+quelli che hanno un accoppiamento non rotto in `spoticar_matches`. L'ordine
+delle fasi nel giro va rivisto di conseguenza, perche' oggi la coda di
+dettaglio gira PRIMA dell'accoppiamento e non saprebbe ancora quali auto sono
+gia' coperte.
+
 ---
 
 ## Chiusi
