@@ -211,6 +211,33 @@ class ClientConRicambio:
         self._url_precedente = None
 
     def get(self, url: str, follow_redirects: bool | None = None) -> httpx.Response:
+        """Una richiesta, con un secondo tentativo se la sessione muore.
+
+        Un 403 di Akamai su questo sito non e' un errore: e' la fine naturale
+        della vita di una sessione. Misurato il 05/09/2026 -- un client fa 16
+        richieste e alla 17a prende 403; un client nuovo creato subito dopo,
+        senza alcuna attesa, ne fa altre 6 tutte a 200.
+
+        Trattarlo come un errore costava due volte: il concessionario in corso
+        veniva perso per l'intero giro, e il blocco veniva contato come
+        segnale di ritmo eccessivo facendo raddoppiare i ritardi -- una
+        correzione inutile, perche' la sessione muore dopo lo stesso numero di
+        richieste a qualunque velocita'.
+
+        Quindi: si ricambia e si riprova una volta sola. Se anche il tentativo
+        con la sessione nuova viene rifiutato, allora il blocco non e' di
+        sessione, e a quel punto l'eccezione risale e la conta
+        l'interruttore.
+        """
+        try:
+            return self._una_richiesta(url, follow_redirects)
+        except BlockedError:
+            # Il finally di _una_richiesta ha gia' ricambiato il client: qui
+            # si riprova sulla sessione nuova, una volta sola. Ricambiare di
+            # nuovo qui sprecherebbe una sessione mai usata.
+            return self._una_richiesta(url, follow_redirects)
+
+    def _una_richiesta(self, url: str, follow_redirects: bool | None = None) -> httpx.Response:
         headers = self._header_di_navigazione()
         bloccato = False
         try:
@@ -255,25 +282,37 @@ def _logga_cambio_backoff(moltiplicatore: float) -> None:
 def crea_client_factory(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[Callable[[], RateLimitedClient], BlockRateTracker]:
-    """Il client_factory usato dal giro Spoticar, con il rallentamento
-    adattivo gia' agganciato.
+    """Il client_factory usato dal giro Spoticar.
 
-    Il parametro `rate_controller` esiste in make_spoticar_client (e in
-    RateLimitedClient) fin dalla nascita del client Spoticar, ma senza
-    un'istanza di BlockRateTracker da passargli non faceva nulla: lo script
-    chiamava make_spoticar_client() senza altri argomenti. Lato AutoScout24
-    questo aggancio esiste in api/app.py (rate_controller = BlockRateTracker(
-    on_backoff_change=...)); qui non esisteva affatto.
+    Il BlockRateTracker resta costruito e restituito, ma **non viene passato
+    ai client**, e questo e' deliberato.
 
-    Un solo BlockRateTracker e' condiviso da tutti i client che la factory
-    costruisce (anche dopo un ricambio di ClientConRicambio): il tasso di
-    blocco osservato descrive il sito, non l'oggetto client in uso in quel
-    momento, e ricominciare a contare da zero a ogni ricambio negherebbe
-    l'adattamento che questa funzione esiste per introdurre.
+    Il rallentamento adattivo e' la risposta giusta al rate limiting: se il
+    sito rifiuta perche' si va troppo forte, andare piu' piano riduce i
+    rifiuti. Su spoticar.it il guasto non ha quella forma. Misurato il
+    05/09/2026: una sessione muore dopo un numero di richieste (16 in una
+    prova a ritmo 1-2 s, 7 in una a ritmo 3-8 s) e un client nuovo riparte
+    subito. Il numero di richieste che una sessione regge non migliora
+    andando piu' piano -- si allunga solo il tempo per consumarle.
+
+    Agganciarlo faceva danno misurabile. Nel giro delle 16:49 il moltiplicatore
+    e' scattato a 2.0 portando i ritardi a 16-24 secondi: meta' della resa, in
+    cambio di nessun blocco risparmiato, perche' ogni sessione moriva comunque
+    dopo le stesse richieste.
+
+    Cio' che risolve i blocchi di sessione e' il ricambio con riprova, in
+    ClientConRicambio.get. Cio' che copre il caso opposto -- un blocco che
+    sopravvive al ricambio, cioe' non di sessione -- e' l'interruttore in
+    run_manager, che si apre dopo cinque blocchi consecutivi.
+
+    Il tracker resta restituito perche' lo script lo registra nell'esito del
+    giro, e perche' se un giorno si osservasse un rifiuto che il ricambio non
+    scioglie, ripassarlo ai client e' una riga.
     """
     rate_controller = BlockRateTracker(on_backoff_change=_logga_cambio_backoff)
 
     def _factory() -> RateLimitedClient:
-        return make_spoticar_client(rate_controller=rate_controller, sleep_fn=sleep_fn)
+        # Nessun rate_controller: vedi la docstring qui sopra.
+        return make_spoticar_client(sleep_fn=sleep_fn)
 
     return _factory, rate_controller

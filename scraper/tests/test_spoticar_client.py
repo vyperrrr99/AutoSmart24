@@ -185,10 +185,17 @@ def test_il_ricambio_conta_anche_un_tentativo_bloccato():
         return c
 
     client = ClientConRicambio(factory, refresh_ogni=1)
-    with pytest.raises(BlockedError):
-        client.get("https://x")
+    # Non solleva piu': il blocco di sessione viene sciolto dal ricambio e la
+    # richiesta riprovata sul client nuovo. Misurato il 05/09/2026 -- un
+    # client nuovo creato subito dopo un blocco, senza attesa, riceve 200.
+    client.get("https://x")
 
-    assert len(creati) == 2, "il tentativo fallito deve comunque far scattare il ricambio"
+    # Tre, e l'aritmetica va detta perche' altrimenti sembra un errore: il
+    # tentativo bloccato ricambia (client 2), la riprova sul client 2 riesce,
+    # e con refresh_ogni=1 anche quella riuscita fa scattare la soglia
+    # (client 3). Entrambi i percorsi di ricambio funzionano, che e' cio' che
+    # questo test verifica.
+    assert len(creati) == 3, "il tentativo fallito deve comunque far scattare il ricambio"
 
 
 def test_il_ricambio_inoltra_largomento_e_il_risultato():
@@ -263,23 +270,30 @@ def test_un_ricambio_di_sessione_torna_allo_stato_di_prima_richiesta():
     assert "referer" not in inviati
 
 
-def test_crea_client_factory_aggancia_un_rate_controller_adattivo():
+def test_crea_client_factory_non_aggancia_il_rate_controller():
     # Prima di questa funzione lo script Spoticar chiamava
     # make_spoticar_client() senza passare rate_controller: il parametro
     # esiste dalla nascita del client (serve per HTTP/2), ma senza
     # un'istanza di BlockRateTracker da passargli non faceva nulla -- lato
     # AutoScout24 questo aggancio esiste in api/app.py, qui non esisteva.
     factory, rate_controller = crea_client_factory(sleep_fn=lambda _: None)
-    assert isinstance(rate_controller, BlockRateTracker)
+    assert isinstance(rate_controller, BlockRateTracker), "resta costruito: lo script lo registra nell'esito"
 
     client = factory()
-    assert client.rate_controller is rate_controller
+    # Deliberatamente NON agganciato. Il backoff adattivo risponde al rate
+    # limiting: se il sito rifiuta perche' si va troppo forte, andare piu'
+    # piano riduce i rifiuti. Qui il guasto non ha quella forma -- misurato il
+    # 05/09/2026, una sessione muore dopo un numero di richieste (16 a ritmo
+    # 1-2 s, 7 a ritmo 3-8 s) e il ritmo non cambia quel numero. Agganciarlo
+    # dimezzava la resa senza risparmiare un solo blocco: nel giro delle 16:49
+    # il moltiplicatore e' scattato a 2.0 portando i ritardi a 16-24 secondi.
+    assert client.rate_controller is None
 
     # Lo stesso rate_controller sopravvive a un client ricostruito: il
     # backoff adattivo racconta il comportamento del sito, non quello di un
     # singolo oggetto client.
     altro_client = factory()
-    assert altro_client.rate_controller is rate_controller
+    assert altro_client.rate_controller is None
 
 
 def test_il_rate_controller_di_crea_client_factory_logga_il_backoff(caplog):
@@ -309,10 +323,32 @@ def test_un_blocco_ricambia_subito_il_client_senza_aspettare_la_soglia():
         return c
 
     client = ClientConRicambio(factory, refresh_ogni=100)
+    client.get("https://x")
+
+    assert len(creati) == 2, "un client appena bloccato non va riusato: va sostituito subito"
+
+
+def test_un_blocco_che_sopravvive_al_ricambio_risale():
+    # Il caso opposto, ed e' quello che l'interruttore deve poter vedere: se
+    # anche la sessione nuova viene rifiutata, il blocco non e' di sessione
+    # (sara' l'indirizzo, o il sito che ha alzato la guardia) e insistere non
+    # serve. Solo allora l'eccezione risale al chiamante.
+    creati: list[_ClientFinto] = []
+
+    def factory():
+        c = _ClientFinto(len(creati), esplode=True)   # ogni client viene rifiutato
+        creati.append(c)
+        return c
+
+    client = ClientConRicambio(factory, refresh_ogni=100)
     with pytest.raises(BlockedError):
         client.get("https://x")
 
-    assert len(creati) == 2, "un client appena bloccato non va riusato: va sostituito subito"
+    # Tre e non due: il primo blocco ricambia (client 2), il secondo blocco
+    # ricambia a sua volta (client 3) prima di lasciar risalire l'eccezione --
+    # cosi' la chiamata successiva non riceve in mano una sessione gia'
+    # respinta. Quello che conta e' che i TENTATIVI siano due, non tre.
+    assert len(creati) == 3, "si riprova una volta sola, non all'infinito"
     assert creati[0].chiuso is True, "il client bloccato va chiuso, non abbandonato"
 
 
