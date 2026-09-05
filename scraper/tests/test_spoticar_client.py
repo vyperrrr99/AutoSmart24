@@ -5,8 +5,8 @@ import respx
 from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
 from autosmart24.scraping.rate_control import BlockRateTracker
 from autosmart24.spoticar.client import (
-    BASE_URL, SPOTICAR_HEADERS, ClientConRicambio, crea_client_factory,
-    make_spoticar_client,
+    BASE_URL, SESSION_REFRESH_REQUESTS, SPOTICAR_HEADERS, ClientConRicambio,
+    crea_client_factory, make_spoticar_client,
 )
 
 
@@ -289,3 +289,64 @@ def test_il_rate_controller_di_crea_client_factory_logga_il_backoff(caplog):
     assert any(
         "backoff" in r.getMessage().lower() for r in caplog.records
     ), "il cambio di passo del backoff adattivo deve finire nel log: e' l'unico canale di osservazione per questo giro"
+
+
+def test_un_blocco_ricambia_subito_il_client_senza_aspettare_la_soglia():
+    # E' l'unico adattamento che la misura del 05/09/2026 sostiene davvero:
+    # quel giorno un processo nuovo, dallo stesso IP e subito dopo un blocco,
+    # ha ripreso a ricevere 200 (docs/FOLLOW-UP.md). Cio' che il sito rifiuta
+    # e' la sessione, non l'indirizzo.
+    #
+    # La soglia qui e' 100 apposta: senza il ricambio forzato dal blocco, il
+    # contatore arriverebbe a 1 su 100 e la richiesta successiva
+    # ripresenterebbe lo stesso barattolo di cookie gia' respinto -- che e'
+    # esattamente cio' che succedeva prima, pausa di tre minuti compresa.
+    creati: list[_ClientFinto] = []
+
+    def factory():
+        c = _ClientFinto(len(creati), esplode=(len(creati) == 0))
+        creati.append(c)
+        return c
+
+    client = ClientConRicambio(factory, refresh_ogni=100)
+    with pytest.raises(BlockedError):
+        client.get("https://x")
+
+    assert len(creati) == 2, "un client appena bloccato non va riusato: va sostituito subito"
+    assert creati[0].chiuso is True, "il client bloccato va chiuso, non abbandonato"
+
+
+def test_la_soglia_di_ricambio_sta_sotto_il_punto_di_blocco_misurato():
+    # Misurato il 05/09/2026 (docs/FOLLOW-UP.md, "Spoticar dietro Akamai"):
+    # 7 richieste passano, poi arriva 403. Una soglia pari o superiore a 7
+    # non farebbe mai in tempo a ricambiare la sessione prima del blocco --
+    # era il caso del vecchio 30, ereditato da AutoScout24.
+    assert SESSION_REFRESH_REQUESTS < 7
+    assert SESSION_REFRESH_REQUESTS == 5
+
+
+@respx.mock
+def test_lordine_degli_header_e_lo_stesso_alla_prima_richiesta_e_alle_successive():
+    # L'ordine degli header in HTTP/2 e' uno dei segnali classici dei bot
+    # manager, e questi header esistono proprio per assomigliare a un
+    # browser. Con la vecchia sovrapposizione di due sole chiavi httpx
+    # spostava "Sec-Fetch-Site" in coda (Headers.update toglie la voce e la
+    # rimette in fondo): la richiesta 1 e la richiesta 2 della stessa
+    # sessione presentavano due ordini diversi, e nessuno dei due era quello
+    # di un browser.
+    respx.get(f"{BASE_URL}/a").mock(return_value=httpx.Response(200, text="ok"))
+    rotta_b = respx.get(f"{BASE_URL}/b").mock(return_value=httpx.Response(200, text="ok"))
+    rotta_a = respx.get(f"{BASE_URL}/a")
+    client = ClientConRicambio(lambda: _istantaneo(), refresh_ogni=100)
+    client.get(f"{BASE_URL}/a")
+    client.get(f"{BASE_URL}/b")
+
+    prima = list(rotta_a.calls[0].request.headers.keys())
+    seconda = list(rotta_b.calls[0].request.headers.keys())
+    # Il Referer e' l'unica voce che puo' comparire in piu': anche un browser
+    # non ne manda uno alla prima pagina di una navigazione. Tolta quella,
+    # l'ordine deve essere identico, voce per voce.
+    assert [k for k in seconda if k != "referer"] == prima
+    assert seconda[-1] == "referer", "la posizione del Referer deve essere fissa"
+    # E "Sec-Fetch-Site" deve restare dov'era, non finire in coda.
+    assert prima.index("sec-fetch-site") == seconda.index("sec-fetch-site")
