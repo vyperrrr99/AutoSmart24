@@ -52,6 +52,12 @@ class RateLimitedClient:
     # volta. Default `None`: AutoScout24 continua a mandare esattamente cio'
     # che mandava prima.
     extra_headers: dict[str, str] | None = None
+    # HTTP/2. Default False: AutoScout24 continua a parlare HTTP/1.1 come ha
+    # sempre fatto. Serve a spoticar.it, dove Akamai rifiuta con 403 ogni
+    # richiesta in HTTP/1.1 -- misurato il 05/09/2026 dallo stesso IP e con gli
+    # stessi header: curl --http2 risponde 200, curl --http1.1 risponde 403.
+    # Non e' una preferenza di prestazioni, e' la condizione per entrare.
+    http2: bool = False
     client: httpx.Client = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -63,6 +69,7 @@ class RateLimitedClient:
             timeout=15.0,
             follow_redirects=True,
             proxy=self.proxy_url,
+            http2=self.http2,
         )
 
     def get(self, url: str, follow_redirects: bool | None = None) -> httpx.Response:
@@ -120,6 +127,7 @@ def make_client(
     retries: int = 2,
     proxy_url: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    http2: bool = False,
 ) -> RateLimitedClient:
     # `or None` e non `get(..., None)`: in un file di ambiente si disattiva una
     # variabile lasciandola vuota, e una stringa vuota passata a httpx non e'
@@ -134,4 +142,5 @@ def make_client(
         sleep_fn=sleep_fn,
         retries=retries,
         extra_headers=extra_headers,
+        http2=http2,
     )

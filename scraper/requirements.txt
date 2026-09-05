@@ -1,4 +1,8 @@
 httpx==0.27.2
+# Serve a httpx per parlare HTTP/2. Akamai, su spoticar.it, rifiuta con 403
+# qualunque richiesta in HTTP/1.1 anche con gli header giusti: misurato il
+# 05/09/2026, curl --http2 -> 200 e curl --http1.1 -> 403 dallo stesso IP.
+h2==4.1.0
 respx==0.21.1
 SQLAlchemy==2.0.35
 psycopg[binary]==3.2.3

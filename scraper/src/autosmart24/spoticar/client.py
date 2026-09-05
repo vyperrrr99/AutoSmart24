@@ -52,6 +52,9 @@ def make_spoticar_client(
         sleep_fn=sleep_fn,
         retries=retries,
         extra_headers=SPOTICAR_HEADERS,
+        # Obbligatorio, non opzionale: in HTTP/1.1 Akamai risponde 403 a
+        # qualunque richiesta, header perfetti compresi.
+        http2=True,
     )
     # make_client sceglie uno user-agent a caso fra quelli di AutoScout24;
     # SPOTICAR_HEADERS lo sovrascrive, ma il campo dell'oggetto resterebbe
