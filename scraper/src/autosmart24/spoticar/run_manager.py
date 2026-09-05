@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable, Iterable
 
 import httpx
 from sqlalchemy import select
@@ -16,8 +17,85 @@ from autosmart24.spoticar.dettaglio import SchedaDettaglio, estrai_dettaglio
 from autosmart24.spoticar.lista import (
     SchedaLista, estrai_marche_dichiarate, estrai_schede, separa_marca_modello,
 )
+from autosmart24.spoticar.rete import (
+    SITEMAP_CONCESSIONARI, concessionari_dalla_sitemap, estrai_concessionario,
+    estrai_url_concessionari,
+)
 
 logger = logging.getLogger(__name__)
+
+# Quanti blocchi (403/429) consecutivi bastano a dichiarare una fase del giro
+# sistematicamente bloccata e a fermarla, invece di continuare a macinare
+# richieste che falliranno comunque.
+#
+# Il round del 05/09/2026 ha incontrato un blocco presto nel ciclo dei
+# concessionari e ha continuato per altri 685, tutti falliti, a 5-7 secondi
+# l'uno: 66 minuti spesi a macinare invece di fermarsi in pochi secondi. E'
+# l'incidente per cui questo interruttore esiste.
+#
+# 5 e' un punto di partenza dichiarato, NON una misura: nessun esperimento ha
+# stabilito quanti blocchi di fila servano a distinguere un blocco sistemico
+# da una sfortuna isolata su Akamai, e ripetere altre prove sul sito adesso
+# rischierebbe di riattivare lo stesso blocco appena subito. Va tarato quando
+# si avranno dati veri raccolti da questo stesso interruttore nei prossimi
+# giri (quante volte scatta, dopo quanti blocchi).
+BLOCCHI_CONSECUTIVI_MASSIMI = 5
+
+# Quanto attendere dopo UN blocco prima di riprovare, cosi' che un blocco
+# isolato non si trasformi subito in una sequenza che fa scattare
+# l'interruttore sopra.
+#
+# Misurato il 05/09/2026: un blocco osservato su spoticar.it non e'
+# permanente, si libera da solo dopo un certo tempo (in un esperimento
+# successivo allo stesso blocco, 24 richieste consecutive a URL distinti sono
+# tutte tornate 200 dopo un'attesa). Quella prova pero' non ha misurato QUANTO
+# tempo di pausa serva a liberare il blocco, solo che una pausa aiuta: i tre
+# minuti qui sotto sono scelti per stare dentro "qualche minuto", non
+# calibrati su un numero osservato. Se un giro futuro registra quanti minuti
+# servono davvero, questo valore va aggiornato con quella misura, non con
+# un'altra supposizione.
+PAUSA_DOPO_BLOCCO_SECONDI = 180
+
+
+class InterruttoreBlocchi:
+    """Conta i blocchi (403/429) consecutivi su una fase del giro e segnala
+    quando aprire il circuito.
+
+    Un esito diverso da un blocco (un successo, o un errore che non e' un
+    blocco) riazzera il conteggio: non e' un fallimento isolato a far
+    scattare l'interruttore, solo una sequenza ININTERROTTA lunga almeno
+    `soglia`. Una volta scattato resta scattato per tutta la vita
+    dell'oggetto -- il chiamante decide cosa farne (fermare la fase,
+    loggare), non questa classe, e non deve "guarire" da solo a meta' round
+    solo perche' una richiesta successiva e' passata.
+    """
+
+    def __init__(self, soglia: int = BLOCCHI_CONSECUTIVI_MASSIMI):
+        self.soglia = soglia
+        self.consecutivi = 0
+        self.scattato = False
+
+    def registra_successo(self) -> None:
+        self.consecutivi = 0
+
+    def registra_blocco(self) -> bool:
+        """Ritorna True esattamente alla chiamata che fa scattare
+        l'interruttore (la transizione), non a ogni chiamata successiva."""
+        self.consecutivi += 1
+        appena_scattato = self.consecutivi >= self.soglia and not self.scattato
+        if self.consecutivi >= self.soglia:
+            self.scattato = True
+        return appena_scattato
+
+
+def _segnala_apertura_interruttore(breaker: "InterruttoreBlocchi", dove: str) -> None:
+    logger.warning(
+        "Spoticar: interruttore aperto dopo %d blocchi (403/429) consecutivi "
+        "%s: fase interrotta per non continuare a macinare richieste che "
+        "falliranno comunque",
+        breaker.soglia, dove,
+    )
+
 
 # Oltre questo numero di pagine per concessionario qualcosa non torna: il piu'
 # grande della rete ne ha poche decine. Serve a non restare in un ciclo se il
@@ -366,7 +444,10 @@ def candidati_spariti(
     return list(session.execute(select(SpoticarListing.ref).where(*filtri)).scalars())
 
 
-def conferma_sparizione(client: RateLimitedClient, url: str, ref: str) -> bool:
+def conferma_sparizione(
+    client: RateLimitedClient, url: str, ref: str,
+    *, breaker: InterruttoreBlocchi | None = None,
+) -> bool:
     """Rilegge la scheda e dice se e' davvero sparita.
 
     Misurato sul sito vero il 04/09/2026: spoticar.it non risponde MAI 404
@@ -390,23 +471,42 @@ def conferma_sparizione(client: RateLimitedClient, url: str, ref: str) -> bool:
     un fatto commerciale senza prova. Qui non si segue nulla
     (`follow_redirects=False`) e si scrive solo "sparito", che a
     differenza di "venduto" non pretende di sapere perche'.
+
+    `breaker`, se passato, riceve l'esito di QUESTA richiesta. Serve perche'
+    questa funzione assorbe da sola il BlockedError (vedi sotto): senza
+    questo aggancio esplicito, un blocco durante il controllo delle
+    sparizioni non arriverebbe mai all'interruttore condiviso dal resto del
+    giro (esegui_giro), perche' l'eccezione non risale fin li'.
     """
     try:
         risposta = client.get(_url_assoluto(url), follow_redirects=False)
     except httpx.HTTPStatusError as exc:
+        # Il sito ha risposto con uno status definito (non un blocco, non un
+        # redirect): e' un successo dal punto di vista dell'interruttore,
+        # anche quando quello status e' un 404.
+        if breaker is not None:
+            breaker.registra_successo()
         return exc.response.status_code in (404, 410)
-    except (BlockedError, httpx.TransportError):
+    except BlockedError:
         # Un blocco non e' una sparizione: non si e' potuto guardare, non
         # vuol dire che non c'e' piu'. Si lascia l'annuncio attivo e si
-        # ritenta al giro successivo. Vale identico per un timeout o una
-        # connessione caduta: httpx.TransportError e' quello che il client
-        # rilancia quando ha finito i tentativi, non e' parente di
+        # ritenta al giro successivo.
+        if breaker is not None:
+            breaker.registra_blocco()
+        return False
+    except httpx.TransportError:
+        # Un timeout o una connessione caduta non e' un blocco: non si
+        # registra ne' come successo ne' come blocco, si lascia
+        # l'interruttore dov'era. httpx.TransportError e' quello che il
+        # client rilancia quando ha finito i tentativi, non e' parente di
         # HTTPStatusError e va intercettato a parte. Senza questo ramo un solo
         # timeout mentre si controlla una sparizione risaliva fuori da
         # esegui_giro e fermava il giro intero -- ogni concessionario
         # successivo mai visitato, la coda di dettaglio mai raggiunta.
         return False
 
+    if breaker is not None:
+        breaker.registra_successo()
     if risposta.is_redirect:
         destinazione = str(risposta.headers.get("location", ""))
         return ref not in destinazione
@@ -433,6 +533,12 @@ class RisultatoGiro:
     arricchiti: int = 0
     bloccati: int = 0
     falliti: int = 0
+    # Vero se l'interruttore (vedi InterruttoreBlocchi) ha fermato il giro
+    # prima della fine per blocchi consecutivi. Deve arrivare fino alla riga
+    # JSON di stato: e' proprio quello che l'incidente del 05/09/2026 -- 66
+    # minuti a macinare 685 fallimenti senza che nulla lo segnalasse finche'
+    # non finiva da solo -- ha reso necessario rendere visibile.
+    interrotto_da_blocchi: bool = False
 
 
 def esegui_giro(
@@ -441,6 +547,8 @@ def esegui_giro(
     *,
     ora: dt.datetime,
     tetto_dettaglio: int = DETTAGLIO_PER_GIRO,
+    breaker: InterruttoreBlocchi | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> RisultatoGiro:
     """Un giro completo: liste, sparizioni, coda di dettaglio.
 
@@ -449,7 +557,19 @@ def esegui_giro(
     giro, e la coda di dettaglio (che pesca da tutta la tabella, non da un
     concessionario) chiude il giro perche' non dipende da un ordine fra
     concessionari.
+
+    `breaker` conta i blocchi (403/429) consecutivi su TUTT'E TRE i cicli di
+    questa funzione (liste, sparizioni, dettaglio): sono fasi diverse per
+    isolamento dei fallimenti, ma per l'interruttore sono un'unica fase di
+    rete, la stessa che l'incidente del 05/09/2026 ha macinato per 66 minuti.
+    Quando scatta, il giro si ferma pulito: il concessionario in corso viene
+    committato (cio' che ha gia' scritto resta), nessun concessionario
+    successivo viene contattato, e la coda di dettaglio non parte. Le fasi
+    che seguono nello script (l'accoppiamento) sono pura SQL e non dipendono
+    da questa funzione, quindi continuano comunque.
     """
+    if breaker is None:
+        breaker = InterruttoreBlocchi()
     esito = RisultatoGiro()
 
     # Il pannello delle faccette si legge UNA volta per giro dalla ricerca
@@ -495,6 +615,7 @@ def esegui_giro(
                 if pagina > 1:
                     url = f"{url}?page={pagina}"
                 risposta = client.get(url)
+                breaker.registra_successo()
                 esito.pagine += 1
                 schede = estrai_schede(risposta.text)
                 if not schede:
@@ -514,6 +635,17 @@ def esegui_giro(
             logger.warning("Spoticar: bloccati sul concessionario %s", geo_code)
             esito.bloccati += 1
             session.rollback()
+            if breaker.registra_blocco():
+                # La transizione che apre l'interruttore: nessuna pausa, ci
+                # si ferma e basta. Un'attesa qui allungherebbe solo la
+                # chiusura di un giro gia' deciso.
+                esito.interrotto_da_blocchi = True
+                _segnala_apertura_interruttore(breaker, "sulle pagine di lista dei concessionari")
+                break
+            # Sotto soglia: un blocco isolato non deve cascare subito
+            # nell'interruttore. Si attende (vedi PAUSA_DOPO_BLOCCO_SECONDI)
+            # e si riprova con il concessionario successivo.
+            sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
             continue
         except (httpx.HTTPStatusError, httpx.TransportError):
             # client.get() alza BlockedError solo su 403/429 (vedi
@@ -551,9 +683,21 @@ def esegui_giro(
         try:
             for ref in candidati_spariti(session, geo_code, visti):
                 riga = session.get(SpoticarListing, ref)
-                if riga and conferma_sparizione(client, riga.url, ref):
+                if riga and conferma_sparizione(client, riga.url, ref, breaker=breaker):
                     marca_sparito(session, ref, ora=ora)
                     esito.spariti += 1
+                if breaker.scattato:
+                    # conferma_sparizione assorbe da sola il BlockedError
+                    # (vedi il suo commento): l'unico modo di sapere qui che
+                    # ha appena registrato un blocco e' guardare lo stato
+                    # dell'interruttore dopo la chiamata, non un'eccezione.
+                    break
+                if breaker.consecutivi > 0:
+                    # L'ultima conferma controllata e' stata un blocco (non
+                    # ancora abbastanza per far scattare l'interruttore): si
+                    # attende prima del prossimo candidato, stessa logica del
+                    # ciclo di lista sopra.
+                    sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
         except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
             logger.warning(
                 "Spoticar: errore durante il controllo delle sparizioni del "
@@ -563,27 +707,158 @@ def esegui_giro(
             session.rollback()
             continue
         session.commit()
+        if breaker.scattato:
+            # Cio' che questo concessionario ha scritto resta (commit appena
+            # fatto): e' solo il resto del giro -- gli altri concessionari,
+            # la coda di dettaglio -- che non deve piu' partire.
+            esito.interrotto_da_blocchi = True
+            _segnala_apertura_interruttore(breaker, "durante il controllo delle sparizioni")
+            break
 
-    da_arricchire = annunci_da_arricchire(session, tetto=tetto_dettaglio)
-    for letti, ref in enumerate(da_arricchire, 1):
-        riga = session.get(SpoticarListing, ref)
-        if riga is None:
-            continue
-        try:
-            risposta = client.get(_url_assoluto(riga.url))
-        except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
-            continue
-        if applica_dettaglio(session, ref, estrai_dettaglio(risposta.text), ora=ora):
-            # Contati solo gli annunci davvero arricchiti, non le pagine
-            # lette: una scheda scartata come vuota lascia `detail_scraped` a
-            # falso e resta in coda, quindi contarla farebbe sembrare smaltito
-            # un arretrato che non si e' mosso.
-            esito.arricchiti += 1
-        # Commit periodico: vedi COMMIT_OGNI. Il costo di una transazione
-        # aperta per ore non lo paga solo questo giro, lo paga tutto il
-        # database.
-        if letti % COMMIT_OGNI == 0:
+    if breaker.scattato:
+        logger.warning("Spoticar: coda di dettaglio saltata, interruttore gia' aperto")
+    else:
+        da_arricchire = annunci_da_arricchire(session, tetto=tetto_dettaglio)
+        for letti, ref in enumerate(da_arricchire, 1):
+            riga = session.get(SpoticarListing, ref)
+            if riga is None:
+                continue
+            try:
+                risposta = client.get(_url_assoluto(riga.url))
+                breaker.registra_successo()
+            except BlockedError:
+                if breaker.registra_blocco():
+                    esito.interrotto_da_blocchi = True
+                    _segnala_apertura_interruttore(breaker, "sulla coda di dettaglio")
+                    break
+                sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
+                continue
+            except (httpx.HTTPStatusError, httpx.TransportError):
+                continue
+            if applica_dettaglio(session, ref, estrai_dettaglio(risposta.text), ora=ora):
+                # Contati solo gli annunci davvero arricchiti, non le pagine
+                # lette: una scheda scartata come vuota lascia `detail_scraped`
+                # a falso e resta in coda, quindi contarla farebbe sembrare
+                # smaltito un arretrato che non si e' mosso.
+                esito.arricchiti += 1
+            # Commit periodico: vedi COMMIT_OGNI. Il costo di una transazione
+            # aperta per ore non lo paga solo questo giro, lo paga tutto il
+            # database.
+            if letti % COMMIT_OGNI == 0:
+                session.commit()
+    session.commit()
+
+    return esito
+
+
+# Ogni quanti concessionari nuovi si fa commit dentro il ciclo della rete. Al
+# primo giro il ciclo fa 690 richieste, da 40 a 90 minuti: con un solo commit
+# alla fine, un errore al concessionario 689 butterebbe via gli altri 688 e il
+# giro dopo li rifarebbe tutti da capo. Costante separata da COMMIT_OGNI (la
+# fase di dettaglio, che ha un budget di tempo diverso, fino a qualche ora e
+# mezza): le due fasi non devono condividere un numero per il solo fatto di
+# chiamarsi allo stesso modo.
+COMMIT_OGNI_RETE = 50
+
+
+@dataclass
+class RisultatoRete:
+    nuovi: int = 0
+    falliti: int = 0
+    disattivati: int = 0
+    interrotto_da_blocchi: bool = False
+
+
+def aggiorna_rete(
+    session: Session,
+    client: RateLimitedClient,
+    *,
+    ora: dt.datetime,
+    commit_ogni: int = COMMIT_OGNI_RETE,
+    breaker: InterruttoreBlocchi | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> RisultatoRete:
+    """Legge la sitemap dei concessionari e aggiorna spoticar_dealers.
+
+    Spostato qui da scripts/spoticar-giro.py, dove viveva come codice di
+    modulo eseguito all'import: non richiamabile da un test, quindi non
+    testabile. L'incidente del 05/09/2026 -- un blocco presto in QUESTO
+    ciclo, poi altri 685 concessionari tentati e falliti uno per uno per 66
+    minuti -- e' successo esattamente qui, e senza una funzione richiamabile
+    non si poteva scrivere una prova che fallisse prima della correzione.
+
+    L'interruttore (vedi `breaker`) copre solo il ciclo sui concessionari,
+    non la lettura della sitemap stessa: quest'ultima e' una sola richiesta,
+    non un ciclo che possa macinare all'infinito, quindi non ha un punto
+    naturale in cui "riprovare dopo una pausa" avrebbe senso.
+    """
+    if breaker is None:
+        breaker = InterruttoreBlocchi()
+    esito = RisultatoRete()
+
+    try:
+        url_rete = estrai_url_concessionari(client.get(SITEMAP_CONCESSIONARI).text)
+    except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
+        # Senza sitemap non si aggiorna la rete, ma il resto del giro (liste,
+        # sparizioni, dettagli, accoppiamento) lavora sui concessionari gia'
+        # a database e non ha motivo di saltare.
+        url_rete = []
+        esito.falliti += 1
+
+    # Un URL il cui codice geografico non si estrae conta come fallimento:
+    # senza contarlo, un elenco letto a meta' passerebbe per completo e la
+    # disattivazione qui sotto spegnerebbe in silenzio i concessionari non
+    # riconosciuti.
+    coppie_rete, illeggibili = concessionari_dalla_sitemap(url_rete)
+    esito.falliti += illeggibili
+
+    geo_visti: set[str] = set()
+    for i, (geo, url) in enumerate(coppie_rete, 1):
+        geo_visti.add(geo)
+        riga = session.get(SpoticarDealer, geo)
+        if riga is not None:
+            riga.last_seen_at = ora
+            riga.active = True
+        else:
+            try:
+                c = estrai_concessionario(client.get(url).text, url)
+                breaker.registra_successo()
+            except BlockedError:
+                # Un blocco su un concessionario non deve costare gli altri:
+                # si conta e si prosegue. Al giro successivo il geo non sara'
+                # ancora a database e verra' ritentato.
+                esito.falliti += 1
+                if breaker.registra_blocco():
+                    esito.interrotto_da_blocchi = True
+                    _segnala_apertura_interruttore(breaker, "sulle pagine dei concessionari")
+                    break
+                sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
+                continue
+            except (httpx.HTTPStatusError, httpx.TransportError):
+                esito.falliti += 1
+                continue
+            session.add(
+                SpoticarDealer(
+                    geo_code=c.geo_code, name=c.name, city=c.city, zip_code=c.zip_code,
+                    latitude=c.latitude, longitude=c.longitude, url=c.url,
+                    first_seen_at=ora, last_seen_at=ora, active=True,
+                )
+            )
+            esito.nuovi += 1
+        if i % commit_ogni == 0:
             session.commit()
     session.commit()
+
+    # I concessionari spariti dalla sitemap si disattivano, ma SOLO se il
+    # giro della rete e' andato a buon fine per intero (sitemap letta, zero
+    # fallimenti, interruttore non scattato): su un elenco parziale si
+    # disattiverebbero in silenzio punti vendita vivi, che poi smetterebbero
+    # di essere visitati e i cui annunci resterebbero congelati per sempre.
+    if url_rete and esito.falliti == 0:
+        for riga in session.query(SpoticarDealer).filter(SpoticarDealer.active.is_(True)):
+            if riga.geo_code not in geo_visti:
+                riga.active = False
+                esito.disattivati += 1
+        session.commit()
 
     return esito

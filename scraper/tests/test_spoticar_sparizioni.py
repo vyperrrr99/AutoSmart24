@@ -6,6 +6,7 @@ import respx
 from autosmart24.db.models import SpoticarListing
 from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
 from autosmart24.spoticar.run_manager import (
+    InterruttoreBlocchi,
     candidati_spariti,
     conferma_sparizione,
     marca_sparito,
@@ -123,6 +124,40 @@ def test_un_timeout_non_conferma_la_sparizione():
         side_effect=httpx.ConnectTimeout("timeout")
     )
     assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2") is False
+
+
+@respx.mock
+def test_un_blocco_durante_conferma_sparizione_alimenta_linterruttore():
+    # conferma_sparizione assorbe da sola il BlockedError (vedi il commento
+    # sopra): senza passargli il breaker esplicitamente, un blocco su questo
+    # percorso non arriverebbe MAI all'interruttore condiviso dal giro,
+    # perche' l'eccezione non risale a esegui_giro. E' esattamente il buco
+    # per cui il ciclo delle sparizioni continuava a essere "isolato" anche
+    # per un blocco sistemico.
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-2").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+    breaker = InterruttoreBlocchi(soglia=2)
+
+    assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2", breaker=breaker) is False
+    assert breaker.consecutivi == 1
+    assert breaker.scattato is False
+
+    assert conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2", breaker=breaker) is False
+    assert breaker.scattato is True
+
+
+@respx.mock
+def test_una_conferma_non_bloccata_riazzera_linterruttore():
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-2").mock(
+        return_value=httpx.Response(200, text="<html>c'e' ancora</html>")
+    )
+    breaker = InterruttoreBlocchi(soglia=2)
+    breaker.registra_blocco()
+
+    conferma_sparizione(_istantaneo(), "/trova-veicoli-usati/auto-2", "2", breaker=breaker)
+
+    assert breaker.consecutivi == 0
 
 
 @respx.mock

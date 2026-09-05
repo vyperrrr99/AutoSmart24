@@ -7,7 +7,8 @@ from autosmart24.db.models import SpoticarDealer, SpoticarListing
 from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
 from autosmart24.spoticar import run_manager
 from autosmart24.spoticar.run_manager import (
-    MARCHE_MINIME, PERCORSO_RICERCA, esegui_giro,
+    MARCHE_MINIME, PAUSA_DOPO_BLOCCO_SECONDI, PERCORSO_RICERCA,
+    InterruttoreBlocchi, esegui_giro,
 )
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
@@ -180,13 +181,21 @@ def test_un_concessionario_bloccato_non_ferma_gli_altri(db_session):
         return_value=httpx.Response(200, text=PAGINA)
     )
 
-    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    pause = []
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        sleep_fn=lambda secondi: pause.append(secondi),
+    )
     db_session.commit()
 
     assert esito.bloccati == 1
     assert esito.falliti == 0
     assert esito.concessionari == 1
     assert esito.nuovi == 1
+    # Un blocco isolato (sotto la soglia di default) non deve fermare il
+    # giro: attende e prosegue con gli altri concessionari.
+    assert esito.interrotto_da_blocchi is False
+    assert pause == [PAUSA_DOPO_BLOCCO_SECONDI], "un blocco isolato deve comunque guadagnare una pausa"
     # Il concessionario bloccato non deve comparire come se fosse stato letto
     # con successo: solo quello raggiungibile conta come "visto".
     assert db_session.get(SpoticarListing, "1202504156") is not None
@@ -195,6 +204,116 @@ def test_un_concessionario_bloccato_non_ferma_gli_altri(db_session):
     vecchio = db_session.get(SpoticarListing, "800001")
     assert vecchio.status == "active"
     assert vecchio.disappeared_at is None
+
+
+@respx.mock
+def test_linterruttore_si_apre_dopo_blocchi_consecutivi_sul_ciclo_di_lista(db_session):
+    # L'incidente del 05/09/2026: un blocco presto nel ciclo, poi altri 685
+    # concessionari tentati e falliti uno per uno per 66 minuti. Con
+    # l'interruttore, il giro deve fermarsi da solo dopo pochi blocchi di
+    # fila invece di arrivare in fondo alla lista.
+    _concessionario(db_session, "0000000001")
+    _concessionario(db_session, "0000000002")
+    _concessionario(db_session, "0000000003")
+    db_session.commit()
+    _rotta_faccette()
+    for geo in ("0000000001", "0000000002"):
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}").mock(
+            return_value=httpx.Response(403, text="Access Denied")
+        )
+    terza_rotta = respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000003").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    pause = []
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        breaker=InterruttoreBlocchi(soglia=2),
+        sleep_fn=lambda secondi: pause.append(secondi),
+    )
+    db_session.commit()
+
+    assert esito.bloccati == 2
+    assert esito.concessionari == 0
+    assert esito.interrotto_da_blocchi is True
+    assert terza_rotta.called is False, "il terzo concessionario non doveva essere contattato"
+    # Il primo blocco (sotto soglia) guadagna una pausa; il secondo e' la
+    # transizione che apre l'interruttore e ferma tutto subito, senza pausa.
+    assert pause == [PAUSA_DOPO_BLOCCO_SECONDI]
+
+
+@respx.mock
+def test_linterruttore_aperto_salta_anche_la_coda_di_dettaglio(db_session):
+    # "Fermare la fase corrente" per il giro Spoticar vuol dire fermare TUTTA
+    # la rete di esegui_giro, non solo il ciclo che ha incontrato il blocco:
+    # se la coda di dettaglio partisse comunque, macinerebbe le stesse
+    # richieste bloccate che l'interruttore esiste per evitare.
+    _concessionario(db_session, "0000000001")
+    _concessionario(db_session, "0000000002")
+    db_session.add(
+        SpoticarListing(
+            ref="900000", url="/trova-veicoli-usati/auto-900000",
+            status="active", detail_scraped=False,
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+        )
+    )
+    db_session.commit()
+    _rotta_faccette()
+    for geo in ("0000000001", "0000000002"):
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}").mock(
+            return_value=httpx.Response(403, text="Access Denied")
+        )
+    dettaglio_rotta = respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-900000").mock(
+        return_value=httpx.Response(200, text=DETTAGLIO)
+    )
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA,
+        breaker=InterruttoreBlocchi(soglia=2), sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert esito.interrotto_da_blocchi is True
+    assert esito.arricchiti == 0
+    assert dettaglio_rotta.called is False, "la coda di dettaglio non doveva partire"
+    assert db_session.get(SpoticarListing, "900000").detail_scraped is False
+
+
+@respx.mock
+def test_linterruttore_si_apre_anche_nel_ciclo_delle_sparizioni(db_session):
+    # conferma_sparizione assorbe da sola il BlockedError: senza passargli il
+    # breaker condiviso, un blocco qui non fermerebbe mai il giro, anche se
+    # sistemico -- vedi il commento su conferma_sparizione.
+    _concessionario(db_session, "0000114856")
+    _concessionario(db_session, "0000999999")
+    _annuncio_preesistente(db_session, "800001", "0000114856")
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856?page=2").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856").mock(
+        return_value=httpx.Response(200, text=PAGINA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/vecchio-annuncio-800001").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+    seconda_rotta = respx.get(f"{BASE_URL}/trova-veicoli-usati/0000999999").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        breaker=InterruttoreBlocchi(soglia=1), sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert esito.interrotto_da_blocchi is True
+    assert esito.concessionari == 1, "il primo concessionario e' stato comunque processato prima dello scatto"
+    assert esito.spariti == 0
+    assert seconda_rotta.called is False, "il secondo concessionario non doveva essere contattato"
+    riga = db_session.get(SpoticarListing, "800001")
+    assert riga.status == "active"
 
 
 @respx.mock
@@ -360,7 +479,7 @@ def test_un_errore_nel_ciclo_delle_sparizioni_non_ferma_il_giro(db_session, monk
             return_value=httpx.Response(200, text=PAGINA)
         )
 
-    def esplode(client, url, ref):
+    def esplode(client, url, ref, *, breaker=None):
         raise httpx.ReadTimeout("guasto iniettato")
 
     monkeypatch.setattr(run_manager, "conferma_sparizione", esplode)

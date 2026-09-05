@@ -1,8 +1,13 @@
 import httpx
+import pytest
 import respx
 
-from autosmart24.scraping.http_client import RateLimitedClient
-from autosmart24.spoticar.client import BASE_URL, SPOTICAR_HEADERS, make_spoticar_client
+from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
+from autosmart24.scraping.rate_control import BlockRateTracker
+from autosmart24.spoticar.client import (
+    BASE_URL, SPOTICAR_HEADERS, ClientConRicambio, crea_client_factory,
+    make_spoticar_client,
+)
 
 
 def _istantaneo(**kwargs) -> RateLimitedClient:
@@ -88,3 +93,118 @@ def test_il_client_autoscout_resta_in_http1():
     assert RateLimitedClient(
         min_delay_seconds=0, max_delay_seconds=0, sleep_fn=lambda _: None
     ).http2 is False
+
+
+class _ClientFinto:
+    """Un doppio di RateLimitedClient che non tocca la rete: serve a
+    verificare il CONTATORE di ClientConRicambio senza dipendere da respx
+    o da httpx, che qui non farebbero altro che rumore."""
+
+    def __init__(self, id_: int, esplode: bool = False):
+        self.id = id_
+        self.chiuso = False
+        self._esplode = esplode
+
+    def get(self, url, follow_redirects=None):
+        if self._esplode:
+            raise BlockedError(403, url)
+        return f"ok-{self.id}-{url}-{follow_redirects}"
+
+    def close(self):
+        self.chiuso = True
+
+
+def test_il_client_si_ricostruisce_ogni_n_richieste():
+    creati: list[_ClientFinto] = []
+
+    def factory():
+        c = _ClientFinto(len(creati))
+        creati.append(c)
+        return c
+
+    client = ClientConRicambio(factory, refresh_ogni=3)
+    for _ in range(3):
+        client.get("https://x/1")
+    # Il terzo tentativo e' quello che raggiunge la soglia: il client
+    # iniziale (creati[0]) ha gia' servito le tre richieste e viene chiuso e
+    # sostituito subito, non alla richiesta successiva.
+    assert len(creati) == 2, "il terzo tentativo deve aver ricreato il client"
+    assert creati[0].chiuso is True, "il client vecchio va chiuso, non abbandonato"
+    assert creati[1].chiuso is False
+
+    client.get("https://x/1")
+    assert len(creati) == 2, "il quarto tentativo usa il client nuovo, non ne crea un terzo"
+
+
+def test_il_ricambio_conta_anche_un_tentativo_bloccato():
+    # Un client appena bloccato e' un client che vale comunque la pena
+    # ricambiare -- la stessa scelta fatta in run_worker_pool per un job
+    # fallito (scraping/concurrency.py). Senza un try/finally attorno alla
+    # chiamata, un'eccezione salterebbe il conteggio e il client bloccato
+    # resterebbe in uso per l'intero giro.
+    creati: list[_ClientFinto] = []
+
+    def factory():
+        c = _ClientFinto(len(creati), esplode=(len(creati) == 0))
+        creati.append(c)
+        return c
+
+    client = ClientConRicambio(factory, refresh_ogni=1)
+    with pytest.raises(BlockedError):
+        client.get("https://x")
+
+    assert len(creati) == 2, "il tentativo fallito deve comunque far scattare il ricambio"
+
+
+def test_il_ricambio_inoltra_largomento_e_il_risultato():
+    creati: list[_ClientFinto] = []
+
+    def factory():
+        c = _ClientFinto(len(creati))
+        creati.append(c)
+        return c
+
+    client = ClientConRicambio(factory, refresh_ogni=10)
+    risultato = client.get("https://x/pagina", follow_redirects=False)
+    assert risultato == "ok-0-https://x/pagina-False"
+
+
+def test_chiudere_il_ricambio_chiude_il_client_attuale():
+    creati: list[_ClientFinto] = []
+
+    def factory():
+        c = _ClientFinto(len(creati))
+        creati.append(c)
+        return c
+
+    client = ClientConRicambio(factory, refresh_ogni=10)
+    client.close()
+    assert creati[0].chiuso is True
+
+
+def test_crea_client_factory_aggancia_un_rate_controller_adattivo():
+    # Prima di questa funzione lo script Spoticar chiamava
+    # make_spoticar_client() senza passare rate_controller: il parametro
+    # esiste dalla nascita del client (serve per HTTP/2), ma senza
+    # un'istanza di BlockRateTracker da passargli non faceva nulla -- lato
+    # AutoScout24 questo aggancio esiste in api/app.py, qui non esisteva.
+    factory, rate_controller = crea_client_factory(sleep_fn=lambda _: None)
+    assert isinstance(rate_controller, BlockRateTracker)
+
+    client = factory()
+    assert client.rate_controller is rate_controller
+
+    # Lo stesso rate_controller sopravvive a un client ricostruito: il
+    # backoff adattivo racconta il comportamento del sito, non quello di un
+    # singolo oggetto client.
+    altro_client = factory()
+    assert altro_client.rate_controller is rate_controller
+
+
+def test_il_rate_controller_di_crea_client_factory_logga_il_backoff(caplog):
+    factory, rate_controller = crea_client_factory(sleep_fn=lambda _: None)
+    with caplog.at_level("WARNING"):
+        rate_controller.record_blocked()
+    assert any(
+        "backoff" in r.getMessage().lower() for r in caplog.records
+    ), "il cambio di passo del backoff adattivo deve finire nel log: e' l'unico canale di osservazione per questo giro"

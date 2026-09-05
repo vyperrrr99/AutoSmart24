@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import logging
 import time
 from typing import Callable
 
+import httpx
+
 from autosmart24.scraping.http_client import RateLimitedClient, make_client
 from autosmart24.scraping.rate_control import BlockRateTracker
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.spoticar.it"
 
@@ -61,3 +66,106 @@ def make_spoticar_client(
     # incoerente con cio' che viene davvero inviato.
     client.user_agent = SPOTICAR_HEADERS["User-Agent"]
     return client
+
+
+# Ogni quante richieste si ricostruisce da zero il client HTTP durante il
+# giro Spoticar.
+#
+# Lato AutoScout24 questo si chiama SCRAPE_SESSION_REFRESH_REQUESTS
+# (api/app.py) e vale 30 di default; run_manager.py lo passa a
+# run_worker_pool (scraping/concurrency.py), che chiude e ricrea il client di
+# ogni worker thread una volta raggiunto quel numero. Il giro Spoticar usava
+# finora UN SOLO client per l'intero giro -- fino a 690 pagine di
+# concessionari piu' liste, dettagli e controlli di sparizione, potenzialmente
+# qualche migliaio di richieste sulla stessa sessione HTTP/2.
+#
+# Il numero qui sotto e' preso identico al default AutoScout24 come punto di
+# partenza onesto: non e' una misura fatta su Spoticar, che il blocco del
+# 05/09/2026 impedisce di rimisurare adesso senza rischiare di riattivarlo.
+SESSION_REFRESH_REQUESTS = 30
+
+
+class ClientConRicambio:
+    """Un client che si ricostruisce da zero ogni `refresh_ogni` richieste.
+
+    Lato AutoScout24 questo lo fa run_worker_pool (scraping/concurrency.py):
+    un pool di worker thread che, prima di ogni richiesta, chiude e ricrea il
+    client se ha gia' fatto abbastanza richieste con quello attuale. Il giro
+    Spoticar non ha un pool -- fa tutte le richieste in sequenza in un solo
+    processo (sitemap, poi i concessionari, poi liste, dettagli e controlli
+    di sparizione) -- quindi qui il ricambio e' un contatore semplice invece
+    della logica di quel pool, ma il principio e' lo stesso: non tenere la
+    stessa sessione HTTP aperta per l'intero giro.
+
+    Il contatore avanza per OGNI tentativo, riuscito o no: un client appena
+    bloccato e' un client che vale comunque la pena ricambiare, la stessa
+    scelta fatta in run_worker_pool per un job fallito.
+    """
+
+    def __init__(
+        self,
+        client_factory: Callable[[], RateLimitedClient],
+        *,
+        refresh_ogni: int = SESSION_REFRESH_REQUESTS,
+    ):
+        self._client_factory = client_factory
+        self._refresh_ogni = max(1, refresh_ogni)
+        self._client = client_factory()
+        self._richieste = 0
+
+    def get(self, url: str, follow_redirects: bool | None = None) -> httpx.Response:
+        try:
+            return self._client.get(url, follow_redirects=follow_redirects)
+        finally:
+            # Nel finally, non dopo il return: un'eccezione (BlockedError
+            # compreso) non deve saltare il conteggio, altrimenti un client
+            # appena bloccato resterebbe in uso invece di essere ricambiato.
+            self._richieste += 1
+            if self._richieste >= self._refresh_ogni:
+                self._client.close()
+                self._client = self._client_factory()
+                self._richieste = 0
+
+    def close(self) -> None:
+        self._client.close()
+
+
+def _logga_cambio_backoff(moltiplicatore: float) -> None:
+    """Rende visibile sul log il backoff adattivo. Spoticar non ha una
+    dashboard che legga eventi di scraping come AutoScout24 (ScrapeEvent):
+    il log di questo processo, catturato da spoticar-giro.sh, e' l'unico
+    canale di osservazione che questo giro ha."""
+    if moltiplicatore > 1.0:
+        logger.warning(
+            "Spoticar: backoff adattivo attivato, i ritardi sono moltiplicati per %s",
+            moltiplicatore,
+        )
+    else:
+        logger.warning("Spoticar: backoff adattivo disattivato, ritardi tornati normali")
+
+
+def crea_client_factory(
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[Callable[[], RateLimitedClient], BlockRateTracker]:
+    """Il client_factory usato dal giro Spoticar, con il rallentamento
+    adattivo gia' agganciato.
+
+    Il parametro `rate_controller` esiste in make_spoticar_client (e in
+    RateLimitedClient) fin dalla nascita del client Spoticar, ma senza
+    un'istanza di BlockRateTracker da passargli non faceva nulla: lo script
+    chiamava make_spoticar_client() senza altri argomenti. Lato AutoScout24
+    questo aggancio esiste in api/app.py (rate_controller = BlockRateTracker(
+    on_backoff_change=...)); qui non esisteva affatto.
+
+    Un solo BlockRateTracker e' condiviso da tutti i client che la factory
+    costruisce (anche dopo un ricambio di ClientConRicambio): il tasso di
+    blocco osservato descrive il sito, non l'oggetto client in uso in quel
+    momento, e ricominciare a contare da zero a ogni ricambio negherebbe
+    l'adattamento che questa funzione esiste per introdurre.
+    """
+    rate_controller = BlockRateTracker(on_backoff_change=_logga_cambio_backoff)
+
+    def _factory() -> RateLimitedClient:
+        return make_spoticar_client(rate_controller=rate_controller, sleep_fn=sleep_fn)
+
+    return _factory, rate_controller
