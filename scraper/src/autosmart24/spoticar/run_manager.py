@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from autosmart24.db.models import SpoticarDealer, SpoticarListing, SpoticarPriceHistory
 from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
-from autosmart24.spoticar.client import BASE_URL
+from autosmart24.spoticar.client import BASE_URL, ClientConRicambio
 from autosmart24.spoticar.dettaglio import SchedaDettaglio, estrai_dettaglio
 from autosmart24.spoticar.lista import (
     SchedaLista, estrai_marche_dichiarate, estrai_schede, separa_marca_modello,
@@ -22,6 +22,18 @@ from autosmart24.spoticar.rete import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Cosa il giro Spoticar passa davvero a queste funzioni.
+#
+# In produzione e' SEMPRE un ClientConRicambio (scripts/spoticar-giro.py): il
+# giro non usa mai un RateLimitedClient nudo, perche' senza il ricambio della
+# sessione la stessa identita' HTTP resterebbe in uso dall'inizio alla fine.
+# Le annotazioni dicevano `RateLimitedClient` e basta -- descrivevano un
+# oggetto che il percorso di produzione non passa mai, mentre chi legge il
+# tipo si aspetta che sia quello vero. I test passano invece il client nudo,
+# che ha lo stesso `get(url, follow_redirects=...)`: entrambi sono veri, e
+# l'unione lo dice invece di nasconderlo.
+ClientSpoticar = RateLimitedClient | ClientConRicambio
 
 # Quanti blocchi (403/429) consecutivi bastano a dichiarare una fase del giro
 # sistematicamente bloccata e a fermarla, invece di continuare a macinare
@@ -117,19 +129,41 @@ TETTO_CONCESSIONARI_PER_GIRO = 115
 
 # Quante schede di dettaglio si leggono al massimo in un giro.
 #
-# Alla prima esecuzione la coda contiene tutto lo stock (circa 16.200 auto):
-# senza tetto il primo giro durerebbe un giorno intero. Con 2.000 a giro
-# l'arretrato iniziale si smaltisce in circa otto notti, e da li' in poi la
-# coda contiene solo gli arrivi nuovi e il tetto non morde piu'.
+# Il conto, con i numeri di questo modulo e di client.py:
 #
-# Va tarato misurando la durata del primo giro, come si e' fatto per
-# DETAIL_PAGES_PER_RUN su AutoScout24.
-DETTAGLIO_PER_GIRO = 2000
+#   - sei giri al giorno = una finestra di 4 ore per giro, e si punta a
+#     starci dentro con largo margine: un giro di ~1,5 ore;
+#   - il ritmo e' 8-12 secondi a richiesta (make_spoticar_client), media 10;
+#   - 1,5 ore = 5.400 secondi = circa 540 richieste in tutto;
+#   - di queste ne sono gia' impegnate ~232: 1 sitemap, 1 pannello delle
+#     faccette e circa 230 pagine di lista (115 concessionari, vedi
+#     TETTO_CONCESSIONARI_PER_GIRO, a due pagine l'uno -- una con i risultati
+#     e una vuota che chiude il ciclo; i 690 della rete fanno ~1.350 pagine
+#     in tutto, cioe' ~2 a testa);
+#   - restano circa 300 richieste per la coda di dettaglio, meno le conferme
+#     di sparizione, che sono poche e sporadiche.
+#
+# Quindi 300, non 2.000. Il 2.000 di prima era stato scelto quando il ritmo
+# era 3-8 secondi e il giro era uno al giorno: a 8-12 secondi sono ~5,6 ore, e
+# sei giri cosi' vorrebbero 33 ore di lavoro in una giornata di 24 -- i giri
+# si accavallerebbero, e due processi che raccolgono dallo stesso IP sono il
+# modo piu' rapido per tornare bloccati. (Il lucchetto in
+# scripts/spoticar-giro.sh impedisce comunque la sovrapposizione, ma un
+# lucchetto che scatta ogni giorno vuol dire che meta' dei giri non parte.)
+#
+# Con 300 a giro e sei giri, l'arretrato iniziale (circa 16.200 auto) si
+# smaltisce in 16.200 / 1.800 = circa nove giorni; da li' in poi la coda
+# contiene solo gli arrivi nuovi e il tetto non morde piu'.
+#
+# Va ritarato misurando la durata dei primi giri veri, come si e' fatto per
+# DETAIL_PAGES_PER_RUN su AutoScout24: i 10 secondi a richiesta sono la media
+# nominale del ritmo, non un tempo di giro osservato.
+DETTAGLIO_PER_GIRO = 300
 
 # Ogni quante scritture si fa commit dentro una fase lunga.
 #
-# La fase di dettaglio legge fino a 2.000 pagine a 3-8 secondi l'una: da una
-# a quattro ore e mezza. Con un solo commit alla fine, su Postgres quella
+# La fase di dettaglio legge fino a 300 pagine a 8-12 secondi l'una: da 40
+# minuti a un'ora. Con un solo commit alla fine, su Postgres quella
 # transazione resta aperta per tutto il tempo e blocca l'orizzonte xmin
 # dell'INTERO database -- comprese le `listings`, che lo scraper AutoScout24
 # riscrive tutta la notte: l'autovacuum non puo' piu' recuperare le versioni
@@ -199,7 +233,9 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio, *, geo_scrivibile: bool) -> boo
     return not any(altri_campi)
 
 
-def _marche_del_giro(client: RateLimitedClient) -> list[str]:
+def _marche_del_giro(
+    client: ClientSpoticar, breaker: InterruttoreBlocchi
+) -> list[str]:
     """L'elenco delle marche dichiarate dalla ricerca globale, una volta a giro.
 
     Restituisce una lista vuota se la pagina non si e' potuta leggere O se il
@@ -208,12 +244,28 @@ def _marche_del_giro(client: RateLimitedClient) -> list[str]:
     controlli e poi riscrive marca e modello di tutte le marche che gli
     mancano. E' il chiamante a decidere cosa farne, e la decisione non e'
     "proseguire come se niente fosse" -- vedi esegui_giro.
+
+    `breaker` non e' facoltativo: questa e' la PRIMA richiesta del giro dopo
+    la sitemap, ed e' quella con cui si scopre che il sito ci sta rifiutando.
+    Prima assorbiva il BlockedError in una lista vuota senza toccare
+    l'interruttore: la lista vuota faceva saltare la fase delle liste, il
+    giro cadeva sulla coda di dettaglio con un contatore ancora a zero, e su
+    un sito sistematicamente bloccato lo stesso blocco veniva riscoperto da
+    capo fase per fase -- fino a tre volte, una dozzina di minuti l'una.
     """
     try:
         risposta = client.get(f"{BASE_URL}{PERCORSO_RICERCA}")
-    except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
+    except BlockedError:
+        logger.warning("Spoticar: pannello delle faccette bloccato (403/429)")
+        if breaker.registra_blocco():
+            _segnala_apertura_interruttore(breaker, "sul pannello delle faccette")
+        return []
+    except (httpx.HTTPStatusError, httpx.TransportError):
+        # Un 500 o un timeout non e' un blocco: l'interruttore resta dov'era,
+        # com'e' gia' per gli altri due cicli di questa funzione.
         logger.warning("Spoticar: pannello delle faccette non raggiungibile")
         return []
+    breaker.registra_successo()
     marche = estrai_marche_dichiarate(risposta.text)
     if len(marche) < MARCHE_MINIME:
         logger.warning(
@@ -504,7 +556,7 @@ def candidati_spariti(
 
 
 def conferma_sparizione(
-    client: RateLimitedClient, url: str, ref: str,
+    client: ClientSpoticar, url: str, ref: str,
     *, breaker: InterruttoreBlocchi | None = None,
 ) -> bool:
     """Rilegge la scheda e dice se e' davvero sparita.
@@ -585,14 +637,18 @@ def marca_sparito(session: Session, ref: str, *, ora: dt.datetime) -> None:
 @dataclass
 class RisultatoGiro:
     concessionari: int = 0
-    # Quanti concessionari attivi esistono in tutto, e quanti ne ha scelti
+    # Quanti concessionari attivi esistono in tutto, quanti ne ha scelti
     # questo giro prima ancora di provare a contattarli (il tetto puo'
-    # sceglierne meno del totale, vedi TETTO_CONCESSIONARI_PER_GIRO). La
-    # differenza fra i due e' quanto resta per i giri successivi: deve finire
-    # nella riga JSON di stato, altrimenti un giro parziale si legge come un
-    # giro completo -- la stessa confusione ("recupero completo" nel log
-    # mentre 2.356 auto restavano non arricchite) gia' costata cara lato
-    # AutoScout24, qui raggiunta da un'altra porta.
+    # sceglierne meno del totale, vedi TETTO_CONCESSIONARI_PER_GIRO) e quanti
+    # ne restano per i giri successivi.
+    #
+    # `rimanenti` NON e' `totali - selezionati`: si calcola a fine ciclo su
+    # quelli davvero completati, perche' un giro interrotto lascia indietro
+    # anche una parte dei selezionati. Deve finire nella riga JSON di stato,
+    # altrimenti un giro parziale si legge come un giro completo -- la stessa
+    # confusione ("recupero completo" nel log mentre 2.356 auto restavano non
+    # arricchite) gia' costata cara lato AutoScout24, qui raggiunta da
+    # un'altra porta.
     concessionari_totali_attivi: int = 0
     concessionari_selezionati: int = 0
     concessionari_rimanenti: int = 0
@@ -613,7 +669,7 @@ class RisultatoGiro:
 
 def esegui_giro(
     session: Session,
-    client: RateLimitedClient,
+    client: ClientSpoticar,
     *,
     ora: dt.datetime,
     tetto_dettaglio: int = DETTAGLIO_PER_GIRO,
@@ -651,7 +707,14 @@ def esegui_giro(
     # separazione per tutti e 690 -- `brand` diventa il titolo intero e
     # `model` resta vuoto, e quell'auto non si accoppia su nessuna delle due
     # passate.
-    marche = _marche_del_giro(client)
+    marche = _marche_del_giro(client, breaker)
+    if breaker.scattato:
+        # Il pannello ha appena fatto scattare l'interruttore (magari
+        # sommandosi a un blocco sulla sitemap, che condivide lo stesso
+        # oggetto): il giro e' finito prima di cominciare, e va detto nel
+        # risultato invece di lasciare `interrotto_da_blocchi` a falso solo
+        # perche' nessun ciclo ha girato.
+        esito.interrotto_da_blocchi = True
 
     esito.concessionari_totali_attivi = session.execute(
         select(func.count())
@@ -691,9 +754,6 @@ def esegui_giro(
         concessionari = []
 
     esito.concessionari_selezionati = len(concessionari)
-    esito.concessionari_rimanenti = max(
-        0, esito.concessionari_totali_attivi - esito.concessionari_selezionati
-    )
 
     for geo_code in concessionari:
         # Azzerato a ogni concessionario: se sopravvivesse al giro successivo,
@@ -787,9 +847,21 @@ def esegui_giro(
         try:
             for ref in candidati_spariti(session, geo_code, visti):
                 riga = session.get(SpoticarListing, ref)
+                # conferma_sparizione assorbe da sola il BlockedError e lo
+                # registra sull'interruttore: l'unico modo di sapere qui che
+                # c'e' stato un blocco e' guardare se il conteggio dei
+                # consecutivi e' cresciuto. Senza questo, `bloccati` restava a
+                # zero anche in un giro fermato dai blocchi -- e la riga di
+                # registro diceva "giro_interrotto_da_blocchi: true,
+                # bloccati: 0", cioe' toglieva all'operatore proprio la serie
+                # storica su cui si distingue un blocco del sito da un errore
+                # del server (vedi l'intestazione di scripts/spoticar-giro.sh).
+                consecutivi_prima = breaker.consecutivi
                 if riga and conferma_sparizione(client, riga.url, ref, breaker=breaker):
                     marca_sparito(session, ref, ora=ora)
                     esito.spariti += 1
+                if breaker.consecutivi > consecutivi_prima:
+                    esito.bloccati += 1
                 if breaker.scattato:
                     # conferma_sparizione assorbe da sola il BlockedError
                     # (vedi il suo commento): l'unico modo di sapere qui che
@@ -802,7 +874,19 @@ def esegui_giro(
                     # attende prima del prossimo candidato, stessa logica del
                     # ciclo di lista sopra.
                     sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
-        except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
+        except BlockedError:
+            # Non dovrebbe arrivare qui (conferma_sparizione lo assorbe), ma
+            # se ci arriva e' un blocco e va contato come tale: `bloccati` e
+            # `falliti` esistono per non confondere il sito che ci riconosce
+            # con il server che sbaglia.
+            logger.warning(
+                "Spoticar: blocco durante il controllo delle sparizioni del "
+                "concessionario %s", geo_code,
+            )
+            esito.bloccati += 1
+            session.rollback()
+            continue
+        except (httpx.HTTPStatusError, httpx.TransportError):
             logger.warning(
                 "Spoticar: errore durante il controllo delle sparizioni del "
                 "concessionario %s", geo_code,
@@ -819,6 +903,21 @@ def esegui_giro(
             _segnala_apertura_interruttore(breaker, "durante il controllo delle sparizioni")
             break
 
+    # Calcolato DOPO il ciclo, non prima: un giro interrotto a meta' (per
+    # l'interruttore, o perche' i concessionari sono stati bloccati uno a uno)
+    # lascia indietro anche parte dei selezionati, non solo i non selezionati.
+    # Calcolandolo prima, un giro che ne aveva scelti 115 e ne ha finiti 40
+    # riferiva 575 rimanenti quando ne restavano 650 -- un giro parziale che
+    # si legge come un giro completo, la stessa confusione ("recupero
+    # completo" nel log mentre 2.356 auto restavano non arricchite) gia'
+    # costata cara lato AutoScout24. Si sottraggono i concessionari DAVVERO
+    # completati (`esito.concessionari`), che sono gli unici a cui e' stato
+    # scritto `last_listed_at` e quindi gli unici che il giro successivo non
+    # ritentera' per primi.
+    esito.concessionari_rimanenti = max(
+        0, esito.concessionari_totali_attivi - esito.concessionari
+    )
+
     if breaker.scattato:
         logger.warning("Spoticar: coda di dettaglio saltata, interruttore gia' aperto")
     else:
@@ -831,6 +930,10 @@ def esegui_giro(
                 risposta = client.get(_url_assoluto(riga.url))
                 breaker.registra_successo()
             except BlockedError:
+                # Contato qui come nei due cicli sopra: un giro fermato sulla
+                # coda di dettaglio deve dire quanti blocchi ha incassato, non
+                # solo che si e' fermato.
+                esito.bloccati += 1
                 if breaker.registra_blocco():
                     esito.interrotto_da_blocchi = True
                     _segnala_apertura_interruttore(breaker, "sulla coda di dettaglio")
@@ -875,7 +978,7 @@ class RisultatoRete:
 
 def aggiorna_rete(
     session: Session,
-    client: RateLimitedClient,
+    client: ClientSpoticar,
     *,
     ora: dt.datetime,
     commit_ogni: int = COMMIT_OGNI_RETE,
@@ -905,9 +1008,10 @@ def aggiorna_rete(
     lui l'ULTIMA classe di richieste per-concessionario del giro. Questa
     funzione fa ora esattamente UNA richiesta HTTP, la sitemap.
 
-    L'interruttore (vedi `breaker`) non e' ancora agganciato a nulla qui: la
-    sitemap e' una sola richiesta, non un ciclo. Il parametro resta perche'
-    l'oggetto e' condiviso con il resto del giro.
+    L'interruttore (vedi `breaker`) riceve l'esito di quella richiesta: e'
+    condiviso con il resto del giro (vedi scripts/spoticar-giro.py), quindi
+    un blocco qui conta gia' verso la soglia invece di lasciare che la fase
+    successiva riscopra da capo un sito che ci ha appena respinti.
     """
     if breaker is None:
         breaker = InterruttoreBlocchi()
@@ -915,10 +1019,18 @@ def aggiorna_rete(
 
     try:
         url_rete = estrai_url_concessionari(client.get(SITEMAP_CONCESSIONARI).text)
-    except (BlockedError, httpx.HTTPStatusError, httpx.TransportError):
+        breaker.registra_successo()
+    except BlockedError:
         # Senza sitemap non si aggiorna la rete, ma il resto del giro (liste,
         # sparizioni, dettagli, accoppiamento) lavora sui concessionari gia'
         # a database e non ha motivo di saltare.
+        url_rete = []
+        esito.falliti += 1
+        if breaker.registra_blocco():
+            esito.interrotto_da_blocchi = True
+            _segnala_apertura_interruttore(breaker, "sulla sitemap dei concessionari")
+    except (httpx.HTTPStatusError, httpx.TransportError):
+        # Un 500 o un timeout non e' un blocco: non tocca l'interruttore.
         url_rete = []
         esito.falliti += 1
 

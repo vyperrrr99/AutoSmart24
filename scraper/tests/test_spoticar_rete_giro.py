@@ -126,6 +126,60 @@ def test_un_blocco_sulla_sitemap_non_crea_nulla_ma_non_esplode(db_session):
     assert db_session.query(SpoticarDealer).count() == 0
 
 
+# --- L'interruttore condiviso ----------------------------------------------
+
+
+@respx.mock
+def test_un_blocco_sulla_sitemap_conta_sullinterruttore_condiviso(db_session):
+    # L'interruttore e' UNO per tutto il giro (vedi scripts/spoticar-giro.py):
+    # un blocco qui deve gia' contare verso la soglia, altrimenti la fase
+    # successiva riscopre da capo un sito che ci ha appena respinti. Prima
+    # aggiorna_rete assorbiva il BlockedError della sitemap senza toccare
+    # l'interruttore -- l'unica richiesta HTTP che questa funzione fa non
+    # arrivava mai al contatore.
+    respx.get("https://www.spoticar.it/sitemaps/35/sitemap.xml").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+    breaker = InterruttoreBlocchi(soglia=5)
+
+    esito = aggiorna_rete(db_session, _istantaneo(), ora=ORA, breaker=breaker)
+    db_session.commit()
+
+    assert esito.falliti == 1
+    assert breaker.consecutivi == 1, "il blocco sulla sitemap deve contare"
+
+
+@respx.mock
+def test_un_blocco_sulla_sitemap_puo_far_scattare_linterruttore(db_session):
+    respx.get("https://www.spoticar.it/sitemaps/35/sitemap.xml").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+
+    esito = aggiorna_rete(
+        db_session, _istantaneo(), ora=ORA, breaker=InterruttoreBlocchi(soglia=1)
+    )
+    db_session.commit()
+
+    assert esito.interrotto_da_blocchi is True
+
+
+@respx.mock
+def test_un_errore_del_server_sulla_sitemap_non_tocca_linterruttore(db_session):
+    # 500 non e' 403: il sito non ci ha riconosciuti, ha sbagliato. Confondere
+    # i due riempirebbe l'interruttore di eventi che non sono blocchi.
+    respx.get("https://www.spoticar.it/sitemaps/35/sitemap.xml").mock(
+        return_value=httpx.Response(500, text="Boom")
+    )
+    breaker = InterruttoreBlocchi(soglia=5)
+
+    esito = aggiorna_rete(db_session, _istantaneo(), ora=ORA, breaker=breaker)
+    db_session.commit()
+
+    assert esito.falliti == 1
+    assert breaker.consecutivi == 0
+    assert esito.interrotto_da_blocchi is False
+
+
 @respx.mock
 def test_aggiorna_rete_non_apre_nessuna_pagina_di_concessionario(db_session):
     # Il rivolo delle coordinate e' stato tolto il 05/09/2026: le coordinate

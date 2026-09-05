@@ -7,8 +7,9 @@ from autosmart24.db.models import SpoticarDealer, SpoticarListing
 from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
 from autosmart24.spoticar import run_manager
 from autosmart24.spoticar.run_manager import (
-    MARCHE_MINIME, PAUSA_DOPO_BLOCCO_SECONDI, PERCORSO_RICERCA,
-    TETTO_CONCESSIONARI_PER_GIRO, InterruttoreBlocchi, esegui_giro,
+    DETTAGLIO_PER_GIRO, MARCHE_MINIME, PAUSA_DOPO_BLOCCO_SECONDI,
+    PERCORSO_RICERCA, TETTO_CONCESSIONARI_PER_GIRO, InterruttoreBlocchi,
+    esegui_giro,
 )
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
@@ -663,3 +664,180 @@ def test_un_concessionario_bloccato_non_registra_di_essere_stato_letto(db_sessio
     db_session.commit()
 
     assert db_session.get(SpoticarDealer, "0000000001").last_listed_at is None
+
+
+# --- L'interruttore condiviso, e i contatori che lo raccontano --------------
+
+
+@respx.mock
+def test_un_blocco_sul_pannello_faccette_conta_sullinterruttore(db_session):
+    # Prima _marche_del_giro assorbiva il BlockedError in una lista vuota
+    # senza toccare l'interruttore: la fase delle liste veniva saltata (per
+    # non riscrivere marca e modello dell'archivio) e il giro cadeva sulla
+    # coda di dettaglio con il contatore ancora a zero, cioe' riscopriva da
+    # capo un sito che aveva appena detto di no. Il pannello e' la PRIMA
+    # richiesta di questa funzione: e' li' che il blocco si vede per primo.
+    _concessionario(db_session, "0000000001")
+    db_session.commit()
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+    breaker = InterruttoreBlocchi(soglia=5)
+
+    esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        breaker=breaker, sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert breaker.consecutivi == 1, "il blocco sul pannello deve contare"
+
+
+@respx.mock
+def test_un_blocco_sul_pannello_puo_fermare_il_giro_subito(db_session):
+    # Con l'interruttore gia' carico (un blocco sulla sitemap, in
+    # aggiorna_rete, che condivide lo stesso oggetto) il pannello e' cio' che
+    # lo fa scattare: il giro deve dirlo, non lasciare
+    # `interrotto_da_blocchi` a falso solo perche' nessun ciclo ha girato.
+    _concessionario(db_session, "0000000001")
+    db_session.add(
+        SpoticarListing(
+            ref="900123", url="/trova-veicoli-usati/auto-900123",
+            status="active", detail_scraped=False,
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+        )
+    )
+    db_session.commit()
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+    dettaglio_rotta = respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-900123").mock(
+        return_value=httpx.Response(200, text=DETTAGLIO)
+    )
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA,
+        breaker=InterruttoreBlocchi(soglia=1), sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert esito.interrotto_da_blocchi is True
+    assert dettaglio_rotta.called is False, "la coda di dettaglio non doveva partire"
+
+
+@respx.mock
+def test_un_giro_fermato_dai_blocchi_dice_quanti_blocchi_ha_incassato(db_session):
+    # `bloccati` veniva incrementato solo nel ciclo delle liste: un giro
+    # fermato sulla coda di dettaglio riferiva
+    # "giro_interrotto_da_blocchi: true, bloccati: 0". L'intestazione di
+    # scripts/spoticar-giro.sh dice che quei contatori esistono proprio
+    # perche' un operatore possa distinguere nel tempo un blocco del sito da
+    # un errore del server: uno zero li' cancella la serie storica su cui
+    # quella distinzione si legge.
+    _concessionario(db_session)
+    for i in range(3):
+        db_session.add(
+            SpoticarListing(
+                ref=f"91000{i}", url=f"/trova-veicoli-usati/auto-91000{i}",
+                dealer_geo_code="0000114856", status="active", detail_scraped=False,
+                first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+            )
+        )
+    db_session.commit()
+    # Il pannello risponde 500 (non un blocco): la fase delle liste si salta
+    # e il giro arriva alla coda di dettaglio con l'interruttore intatto.
+    respx.get(f"{BASE_URL}{PERCORSO_RICERCA}").mock(
+        return_value=httpx.Response(500, text="salta la fase liste")
+    )
+    for i in range(3):
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/auto-91000{i}").mock(
+            return_value=httpx.Response(403, text="Access Denied")
+        )
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA,
+        breaker=InterruttoreBlocchi(soglia=2), sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert esito.interrotto_da_blocchi is True
+    assert esito.bloccati == 2, "i blocchi della coda di dettaglio devono contarsi"
+
+
+@respx.mock
+def test_un_blocco_nel_controllo_delle_sparizioni_finisce_nel_contatore(db_session):
+    # conferma_sparizione assorbe da sola il BlockedError, quindi qui il
+    # blocco non arriva come eccezione: senza guardare l'interruttore, questo
+    # ciclo restava l'unico a non alimentare `bloccati`.
+    _concessionario(db_session, "0000114856")
+    _annuncio_preesistente(db_session, "800021", "0000114856")
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856?page=2").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856").mock(
+        return_value=httpx.Response(200, text=PAGINA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/vecchio-annuncio-800021").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        breaker=InterruttoreBlocchi(soglia=1), sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert esito.bloccati == 1
+    assert esito.spariti == 0, "un blocco non e' una sparizione"
+
+
+@respx.mock
+def test_un_giro_interrotto_dice_quanti_concessionari_restano_davvero(db_session):
+    # `concessionari_rimanenti` era calcolato PRIMA del ciclo, come
+    # totali - selezionati: un giro che ne sceglie 2 e viene fermato dopo il
+    # primo riferiva 1 rimanente quando ne restavano 2 (il secondo, mai
+    # contattato, torna in coda con last_listed_at ancora nullo). Un giro
+    # parziale che si legge come un giro completo.
+    _concessionario(db_session, "0000000001")
+    _concessionario(db_session, "0000000002")
+    _concessionario(db_session, "0000000003")
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000001?page=2").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000001").mock(
+        return_value=httpx.Response(200, text=PAGINA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000002").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+    # Nessuna rotta per il terzo: il tetto ne seleziona due.
+
+    esito = esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        tetto_concessionari=2, breaker=InterruttoreBlocchi(soglia=1),
+        sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert esito.interrotto_da_blocchi is True
+    assert esito.concessionari == 1, "solo il primo e' stato completato"
+    assert esito.concessionari_selezionati == 2
+    assert esito.concessionari_totali_attivi == 3
+    assert esito.concessionari_rimanenti == 2, (
+        "restano il bloccato e il mai selezionato, non solo il mai selezionato"
+    )
+
+
+def test_il_tetto_di_dettaglio_di_default_e_300():
+    # Il conto sta sul commento di DETTAGLIO_PER_GIRO: sei giri al giorno,
+    # una finestra di 4 ore l'uno, un giro di ~1,5 ore = ~540 richieste a
+    # 8-12 secondi l'una, meno ~232 gia' impegnate fra sitemap, pannello e
+    # 230 pagine di lista. Il vecchio 2.000 era stato scelto a 3-8 secondi e
+    # con un giro al giorno: a 8-12 secondi sono ~5,6 ore, e sei giri cosi'
+    # non stanno in ventiquattro ore -- si accavallerebbero, raddoppiando la
+    # frequenza di richieste da un solo IP.
+    assert DETTAGLIO_PER_GIRO == 300
