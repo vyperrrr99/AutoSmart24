@@ -102,3 +102,12 @@ I documenti continuano a stare nei `docs/`, che è la sede giusta per ciò che v
 versionato. La casella serve a dire **che** un documento c'è: è la notifica che
 mancava, ed è il motivo per cui una vostra richiesta è rimasta ferma quattro
 giorni con il lavoro dall'altra parte già pronto.
+
+---
+
+## Aggiunta del 05/09/2026
+
+- **`BI-RETE-SPOTICAR.md`** (05/09/2026) — cinque tabelle nuove con lo stock
+  del sito Spoticar e il suo accoppiamento con gli annunci AutoScout24 degli
+  stessi concessionari. Nulla di preesistente cambia. Da leggere la sezione
+  "cosa non e' vero, o non lo e' ancora" prima di costruirci sopra.
