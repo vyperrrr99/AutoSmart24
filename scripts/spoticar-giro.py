@@ -32,6 +32,7 @@ from autosmart24.spoticar.accoppiamento import (  # noqa: E402
 )
 from autosmart24.spoticar.client import ClientConRicambio, crea_client_factory  # noqa: E402
 from autosmart24.spoticar.run_manager import (  # noqa: E402
+    DETTAGLIO_PER_GIRO, TETTO_CONCESSIONARI_PER_GIRO,
     InterruttoreBlocchi, RisultatoGiro, aggiorna_rete, esegui_giro,
 )
 
@@ -76,12 +77,24 @@ risultato_rete = aggiorna_rete(sessione, client, ora=ora, breaker=interruttore)
 #
 # Si cattura Exception e non un tipo preciso apposta: cio' che questo blocco
 # protegge non e' un errore noto, sono quelli che non abbiamo ancora visto.
+# I due tetti sono sovrascrivibili dall'ambiente. Servono per il primo
+# riempimento: a regime il giro ne visita 115 sei volte al giorno, ma la prima
+# volta si vuole la rete intera in una passata sola, e cambiare il codice per
+# un'esecuzione una tantum sarebbe il modo sbagliato di farlo.
+#
+#   SPOTICAR_TETTO_CONCESSIONARI=690 SPOTICAR_TETTO_DETTAGLIO=20000 ./scripts/spoticar-giro.sh
+TETTO_CONCESSIONARI = int(os.environ.get("SPOTICAR_TETTO_CONCESSIONARI", TETTO_CONCESSIONARI_PER_GIRO))
+TETTO_DETTAGLIO = int(os.environ.get("SPOTICAR_TETTO_DETTAGLIO", DETTAGLIO_PER_GIRO))
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("spoticar-giro")
 
 guasto_del_giro = None
 try:
-    esito = esegui_giro(sessione, client, ora=ora, breaker=interruttore)
+    esito = esegui_giro(
+        sessione, client, ora=ora, breaker=interruttore,
+        tetto_concessionari=TETTO_CONCESSIONARI, tetto_dettaglio=TETTO_DETTAGLIO,
+    )
 except Exception as exc:  # noqa: BLE001 -- vedi sopra
     guasto_del_giro = f"{type(exc).__name__}: {exc}"
     logger.exception("Spoticar: il giro si e' interrotto, l'accoppiamento prosegue")
@@ -125,6 +138,7 @@ print(json.dumps({
     "arricchiti": esito.arricchiti,
     "bloccati": esito.bloccati,
     "senza_filtro": esito.senza_filtro,
+    "tetto_concessionari": TETTO_CONCESSIONARI,
     "guasto": guasto_del_giro,
     "falliti": esito.falliti,
     "giro_interrotto_da_blocchi": esito.interrotto_da_blocchi,
