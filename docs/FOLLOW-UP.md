@@ -121,6 +121,39 @@ usa quel conteggio.
 registrato per quell'annuncio, non solo da `row.price` in memoria. Le righe
 gia' scritte si ripuliscono con una query una tantum.
 
+### Spoticar dietro Akamai: la strategia decisa il 05/09/2026
+
+Il primo giro e' stato bloccato dopo poche richieste e ha continuato a bussare
+685 volte in 66 minuti. Misurato lo stesso giorno: 7 richieste passano poi
+arriva 403; il blocco dura e poi si rilascia da solo; un processo nuovo dopo un
+blocco riparte subito. I cookie ricevuti sono `ak_bmsc`, `bm_mi`, `bm_sv` --
+**non** `_abck`, quindi e' Bot Manager nella versione senza sensore
+JavaScript: nessuna challenge da eseguire.
+
+Ordine di intervento deciso con l'utente:
+
+1. **Meno richieste.** Le liste si chiedono gia' per concessionario
+   (`/trova-veicoli-usati/<geo>`), quindi l'attribuzione al venditore viene
+   dall'URL. Nome, citta' e CAP arrivano dal dataLayer di qualunque scheda di
+   dettaglio. Restano solo le coordinate, da prendere a rivolo (venti pagine di
+   concessionario a giro). Elimina le 690 richieste su cui siamo caduti.
+2. **Header coerenti.** `Sec-Fetch-Site: none` su ogni richiesta dice "sono
+   arrivato dal nulla" migliaia di volte; un browser manda `same-origin` e un
+   `Referer` navigando dentro il sito.
+3. **Ritmo dichiarato dal sito.** Il loro robots.txt chiede `Crawl-delay: 10`
+   ai crawler che nomina; noi andiamo a 3-8 secondi.
+4. **Spalmare.** ~1.350 pagine di lista in sei riprese nell'arco della giornata
+   invece che in una raffica di quattro ore.
+5. Interruttore sui blocchi consecutivi, backoff adattivo, rinnovo sessione
+   (in lavorazione).
+
+**Proxy: solo come ultima risorsa.** **Playwright: piano B**, eventualmente
+come scraper separato, se i punti sopra non bastano.
+
+Non si fa: falsificazione dell'impronta TLS (la misura dice che httpx in HTTP/2
+passa, quindi non e' li' che ci discriminano) e browser headless (servirebbe se
+ci fosse `_abck` da validare, e non c'e').
+
 ---
 
 ## Chiusi
