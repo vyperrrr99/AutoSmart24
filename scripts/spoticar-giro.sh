@@ -70,6 +70,7 @@ REGISTRO=stato/spoticar-giri.jsonl
 # butta via la serie storica su cui quella distinzione si legge, e lascia senza
 # risposta la domanda "da quando succede?".
 if ! OUT=$(sudo -n docker compose run --rm --no-deps \
+      -e SPOTICAR_TETTO_CONCESSIONARI -e SPOTICAR_TETTO_DETTAGLIO \
       -v "$PWD/scripts:/scripts" \
       app python /scripts/spoticar-giro.py 2>&1); then
   echo "$(date '+%d/%m %H:%M') GIRO SPOTICAR FALLITO"
