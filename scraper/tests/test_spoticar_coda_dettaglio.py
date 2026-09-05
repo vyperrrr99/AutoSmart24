@@ -168,6 +168,64 @@ def test_un_geo_code_noto_viene_scritto(db_session):
     assert db_session.get(SpoticarListing, "1202504156").dealer_geo_code == "0000114856"
 
 
+def test_il_dettaglio_riempie_il_concessionario_ancora_privo_di_anagrafica(db_session):
+    # Nome, citta' e CAP arrivano gratis dal dataLayer di qualunque scheda di
+    # dettaglio (edealerName/City/PostalCode): con il roster che ora viene
+    # dalla sola sitemap (vedi aggiorna_rete), un concessionario nasce senza
+    # questi tre campi e li riceve dalla prima scheda di dettaglio che lo
+    # nomina, invece che da una richiesta dedicata alla sua pagina.
+    db_session.add(
+        SpoticarDealer(
+            geo_code="0000114856", url="/concessionari/x-0000114856",
+            first_seen_at=ORA, last_seen_at=ORA, active=True,
+        )
+    )
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session,
+        "1202504156",
+        SchedaDettaglio(
+            plate="AB123CD", dealer_geo_code="0000114856",
+            dealer_name="Spoticar Sesto", dealer_city="sesto san giovanni",
+            dealer_zip="20099",
+        ),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    concessionario = db_session.get(SpoticarDealer, "0000114856")
+    assert concessionario.name == "Spoticar Sesto"
+    assert concessionario.city == "sesto san giovanni"
+    assert concessionario.zip_code == "20099"
+
+
+def test_il_dettaglio_non_sovrascrive_lanagrafica_gia_nota(db_session):
+    db_session.add(
+        SpoticarDealer(
+            geo_code="0000114856", name="Nome Originale",
+            url="/concessionari/x-0000114856",
+            first_seen_at=ORA, last_seen_at=ORA, active=True,
+        )
+    )
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session,
+        "1202504156",
+        SchedaDettaglio(
+            plate="AB123CD", dealer_geo_code="0000114856",
+            dealer_name="Nome Diverso",
+        ),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    assert db_session.get(SpoticarDealer, "0000114856").name == "Nome Originale"
+
+
 def test_un_geo_code_sconosciuto_da_solo_non_e_una_prova(db_session):
     # Il guardiano del dettaglio vuoto e il percorso di scrittura devono
     # guardare gli stessi campi. dealer_geo_code si scrive solo se il codice

@@ -72,7 +72,12 @@ class RateLimitedClient:
             http2=self.http2,
         )
 
-    def get(self, url: str, follow_redirects: bool | None = None) -> httpx.Response:
+    def get(
+        self,
+        url: str,
+        follow_redirects: bool | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
         """`follow_redirects=False` restituisce il 3xx invece di seguirlo.
 
         Serve sulle pagine di dettaglio: AutoScout non risponde 404 per un
@@ -80,15 +85,27 @@ class RateLimitedClient:
         redirect si scarica una pagina da diecimila risultati al posto di un
         annuncio, e farlo migliaia di volte di fila e' cio' per cui il sito ci
         ha bloccati tre volte.
+
+        `headers`, se passato, si somma additivamente a quelli di default del
+        client (httpx unisce i due insiemi, un header con la stessa chiave
+        sovrascrive solo quella voce): serve a Spoticar per mandare
+        `Sec-Fetch-Site`/`Referer` diversi richiesta per richiesta senza
+        toccare gli header fissi impostati in __post_init__. Default `None`:
+        nessuna chiamata esistente lo passa, quindi il comportamento di
+        AutoScout24 (e di ogni get() di oggi) resta identico.
         """
         attempts = max(0, self.retries) + 1
         for attempt in range(1, attempts + 1):
             multiplier = self.rate_controller.delay_multiplier() if self.rate_controller else 1.0
             delay = random.uniform(self.min_delay_seconds, self.max_delay_seconds) * multiplier
             self.sleep_fn(delay)
+            kwargs: dict = {}
+            if follow_redirects is not None:
+                kwargs["follow_redirects"] = follow_redirects
+            if headers is not None:
+                kwargs["headers"] = headers
             try:
-                response = self.client.get(url) if follow_redirects is None \
-                    else self.client.get(url, follow_redirects=follow_redirects)
+                response = self.client.get(url, **kwargs)
             except httpx.TransportError as exc:
                 if attempt >= attempts:
                     raise

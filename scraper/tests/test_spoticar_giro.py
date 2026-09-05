@@ -8,7 +8,7 @@ from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
 from autosmart24.spoticar import run_manager
 from autosmart24.spoticar.run_manager import (
     MARCHE_MINIME, PAUSA_DOPO_BLOCCO_SECONDI, PERCORSO_RICERCA,
-    InterruttoreBlocchi, esegui_giro,
+    TETTO_CONCESSIONARI_PER_GIRO, InterruttoreBlocchi, esegui_giro,
 )
 
 ORA = dt.datetime(2026, 9, 4, 22, 0, 0)
@@ -102,11 +102,12 @@ def _istantaneo():
     return make_spoticar_client(min_delay_seconds=0, max_delay_seconds=0, sleep_fn=lambda _: None)
 
 
-def _concessionario(session, geo="0000114856"):
+def _concessionario(session, geo="0000114856", *, last_listed_at=None):
     session.add(
         SpoticarDealer(
             geo_code=geo, name="Spoticar Sesto", url=f"/concessionari/x-{geo}",
             first_seen_at=ORA, last_seen_at=ORA, active=True,
+            last_listed_at=last_listed_at,
         )
     )
 
@@ -585,3 +586,80 @@ def test_un_pannello_faccette_mutilato_e_illeggibile_quanto_uno_assente(db_sessi
     riga = db_session.get(SpoticarListing, "1202504157")
     assert riga.brand == "Volkswagen"
     assert riga.model == "Golf"
+
+
+# --- Il tetto per giro e il round-robin sui concessionari -------------------
+
+
+def test_il_tetto_di_default_e_115():
+    # 690 concessionari (sitemap_35.xml, misurato il 04/09/2026) / 6 riprese
+    # al giorno = 115: la cifra decisa con l'utente per spalmare un giro
+    # completo sull'arco della giornata (docs/FOLLOW-UP.md, "Spalmare").
+    assert TETTO_CONCESSIONARI_PER_GIRO == 115
+
+
+@respx.mock
+def test_il_tetto_seleziona_i_meno_visitati_di_recente_prima_degli_altri(db_session):
+    # Mai visitato (last_listed_at NULL) viene prima di tutti; a parita' di
+    # questo, il meno visitato di recente. Nessuna rotta e' registrata per il
+    # terzo concessionario: se il tetto lo selezionasse per errore, respx
+    # farebbe fallire il test alzando AllMockedAssertionError.
+    _concessionario(db_session, "0000000001", last_listed_at=None)
+    _concessionario(db_session, "0000000002", last_listed_at=ORA - dt.timedelta(days=2))
+    _concessionario(db_session, "0000000003", last_listed_at=ORA - dt.timedelta(days=1))
+    db_session.commit()
+    _rotta_faccette()
+    for geo in ("0000000001", "0000000002"):
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}?page=2").mock(
+            return_value=httpx.Response(200, text=VUOTA)
+        )
+        respx.get(f"{BASE_URL}/trova-veicoli-usati/{geo}").mock(
+            return_value=httpx.Response(200, text=VUOTA)
+        )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0, tetto_concessionari=2)
+    db_session.commit()
+
+    assert esito.concessionari_totali_attivi == 3
+    assert esito.concessionari_selezionati == 2
+    assert esito.concessionari_rimanenti == 1
+    assert esito.concessionari == 2
+
+
+@respx.mock
+def test_un_concessionario_processato_registra_quando_e_stato_letto(db_session):
+    _concessionario(db_session, "0000114856", last_listed_at=None)
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856?page=2").mock(
+        return_value=httpx.Response(200, text=VUOTA)
+    )
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000114856").mock(
+        return_value=httpx.Response(200, text=PAGINA)
+    )
+
+    esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    assert db_session.get(SpoticarDealer, "0000114856").last_listed_at == ORA
+
+
+@respx.mock
+def test_un_concessionario_bloccato_non_registra_di_essere_stato_letto(db_session):
+    # Cosi' il giro successivo lo ritenta subito (resta in cima alla coda
+    # round-robin) invece di aspettare che tutti gli altri concessionari
+    # passino davanti a lui.
+    _concessionario(db_session, "0000000001", last_listed_at=None)
+    db_session.commit()
+    _rotta_faccette()
+    respx.get(f"{BASE_URL}/trova-veicoli-usati/0000000001").mock(
+        return_value=httpx.Response(403, text="Access Denied")
+    )
+
+    esegui_giro(
+        db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0,
+        sleep_fn=lambda _: None,
+    )
+    db_session.commit()
+
+    assert db_session.get(SpoticarDealer, "0000000001").last_listed_at is None

@@ -219,6 +219,17 @@ class SpoticarDealer(Base):
     first_seen_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
     last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Quando le pagine di lista di QUESTO concessionario sono state lette
+    # l'ultima volta (non quando il concessionario e' comparso o ricomparso
+    # nella sitemap, che e' last_seen_at sopra). NULL per un concessionario
+    # mai ancora visitato dal ciclo delle liste. Regge il round-robin del
+    # tetto per giro (vedi TETTO_CONCESSIONARI_PER_GIRO in run_manager.py):
+    # ordinare per questo campo, NULL prima di tutto, fa si' che ogni giro
+    # riprenda da dove il precedente si era fermato senza un cursore a file
+    # -- un cursore a file ha gia' causato un incidente vero in questo
+    # progetto (2.356 auto saltate in silenzio), un timestamp non puo'
+    # sviluppare lo stesso guasto.
+    last_listed_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class SpoticarListing(Base):

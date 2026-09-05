@@ -89,10 +89,45 @@ def test_il_client_spoticar_parla_http2():
     import h2  # noqa: F401  -- senza il pacchetto, http2=True esplode a runtime
 
 
+def test_i_ritardi_di_default_seguono_il_crawl_delay_dichiarato():
+    # robots.txt di spoticar.it dichiara Crawl-delay: 10 (misurato il
+    # 05/09/2026). 8-12 secondi centra quel valore; il vecchio 3-8 (ancora il
+    # default di RateLimitedClient, ereditato da AutoScout24) ci sta spesso
+    # sotto.
+    client = make_spoticar_client(sleep_fn=lambda _: None)
+    assert client.min_delay_seconds == 8.0
+    assert client.max_delay_seconds == 12.0
+
+
 def test_il_client_autoscout_resta_in_http1():
     assert RateLimitedClient(
         min_delay_seconds=0, max_delay_seconds=0, sleep_fn=lambda _: None
     ).http2 is False
+
+
+@respx.mock
+def test_get_senza_largomento_headers_non_cambia_niente_per_autoscout():
+    # Il parametro `headers` di RateLimitedClient.get e' additivo: il
+    # comportamento di AutoScout24, che non lo passa mai, deve restare
+    # identico a prima che esistesse.
+    rotta = respx.get("https://example.test/x").mock(return_value=httpx.Response(200, text="ok"))
+    base = RateLimitedClient(min_delay_seconds=0, max_delay_seconds=0, sleep_fn=lambda _: None)
+    base.get("https://example.test/x")
+    inviati = rotta.calls[0].request.headers
+    assert "referer" not in inviati
+
+
+@respx.mock
+def test_get_con_headers_li_aggiunge_sopra_i_default_senza_sostituirli():
+    # Additivo per davvero: un header passato a get() deve arrivare sulla
+    # richiesta vera SENZA far sparire gli altri header di default del
+    # client (user-agent compreso).
+    rotta = respx.get("https://example.test/x").mock(return_value=httpx.Response(200, text="ok"))
+    client = RateLimitedClient(min_delay_seconds=0, max_delay_seconds=0, sleep_fn=lambda _: None)
+    client.get("https://example.test/x", headers={"Referer": "https://example.test/prima"})
+    inviati = rotta.calls[0].request.headers
+    assert inviati["referer"] == "https://example.test/prima"
+    assert "user-agent" in inviati, "gli header passati a get() non devono cancellare i default"
 
 
 class _ClientFinto:
@@ -105,7 +140,7 @@ class _ClientFinto:
         self.chiuso = False
         self._esplode = esplode
 
-    def get(self, url, follow_redirects=None):
+    def get(self, url, follow_redirects=None, headers=None):
         if self._esplode:
             raise BlockedError(403, url)
         return f"ok-{self.id}-{url}-{follow_redirects}"
@@ -180,6 +215,52 @@ def test_chiudere_il_ricambio_chiude_il_client_attuale():
     client = ClientConRicambio(factory, refresh_ogni=10)
     client.close()
     assert creati[0].chiuso is True
+
+
+@respx.mock
+def test_la_prima_richiesta_del_ricambio_manda_none_e_niente_referer():
+    # SPOTICAR_HEADERS gia' manda "Sec-Fetch-Site: none" e nessun Referer di
+    # default: la primissima richiesta di una sessione non deve avere un
+    # Referer aggiunto sopra.
+    rotta = respx.get(f"{BASE_URL}/a").mock(return_value=httpx.Response(200, text="ok"))
+    client = ClientConRicambio(lambda: _istantaneo(), refresh_ogni=100)
+    client.get(f"{BASE_URL}/a")
+    inviati = rotta.calls[0].request.headers
+    assert inviati["sec-fetch-site"] == "none"
+    assert "referer" not in inviati
+
+
+@respx.mock
+def test_la_seconda_richiesta_manda_same_origin_e_il_referer_della_precedente():
+    # Un browser che passa da una pagina all'altra dello stesso sito manda
+    # "Sec-Fetch-Site: same-origin" e un Referer verso la pagina di
+    # provenienza -- mandare "none" per migliaia di richieste di fila (come
+    # succedeva prima) e' un segnale piatto che nessun browser produce.
+    respx.get(f"{BASE_URL}/a").mock(return_value=httpx.Response(200, text="ok"))
+    rotta_b = respx.get(f"{BASE_URL}/b").mock(return_value=httpx.Response(200, text="ok"))
+    client = ClientConRicambio(lambda: _istantaneo(), refresh_ogni=100)
+    client.get(f"{BASE_URL}/a")
+    client.get(f"{BASE_URL}/b")
+    inviati = rotta_b.calls[0].request.headers
+    assert inviati["sec-fetch-site"] == "same-origin"
+    assert inviati["referer"] == f"{BASE_URL}/a"
+
+
+@respx.mock
+def test_un_ricambio_di_sessione_torna_allo_stato_di_prima_richiesta():
+    # Un client ricostruito e' una sessione nuova agli occhi di Akamai: la
+    # prima richiesta della sessione nuova deve tornare a "none", non
+    # continuare a portare il Referer della sessione appena chiusa.
+    respx.get(f"{BASE_URL}/a").mock(return_value=httpx.Response(200, text="ok"))
+    respx.get(f"{BASE_URL}/b").mock(return_value=httpx.Response(200, text="ok"))
+    rotta_c = respx.get(f"{BASE_URL}/c").mock(return_value=httpx.Response(200, text="ok"))
+    client = ClientConRicambio(lambda: _istantaneo(), refresh_ogni=2)
+    client.get(f"{BASE_URL}/a")
+    client.get(f"{BASE_URL}/b")  # il secondo tentativo fa scattare il ricambio
+    client.get(f"{BASE_URL}/c")  # prima richiesta della sessione nuova
+    inviati = rotta_c.calls[0].request.headers
+    assert inviati["sec-fetch-site"] == "none"
+    assert "referer" not in inviati
 
 
 def test_crea_client_factory_aggancia_un_rate_controller_adattivo():

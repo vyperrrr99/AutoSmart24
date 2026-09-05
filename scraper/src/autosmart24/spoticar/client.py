@@ -44,8 +44,15 @@ SPOTICAR_HEADERS: dict[str, str] = {
 
 
 def make_spoticar_client(
-    min_delay_seconds: float = 3.0,
-    max_delay_seconds: float = 8.0,
+    # Il robots.txt di spoticar.it dichiara "Crawl-delay: 10" ai crawler che
+    # nomina (misurato il 05/09/2026, docs/FOLLOW-UP.md: "Ritmo dichiarato
+    # dal sito"). 3-8 secondi (l'intervallo ereditato da AutoScout24, che non
+    # ha questo vincolo) sta sotto quella richiesta quasi sempre; 8-12
+    # secondi ci sta sempre sopra, centrata sul valore dichiarato invece che
+    # a ridosso di esso. E' la misura piu' difendibile fra quelle possibili
+    # e costa solo tempo di orologio, non complessita'.
+    min_delay_seconds: float = 8.0,
+    max_delay_seconds: float = 12.0,
     rate_controller: BlockRateTracker | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     retries: int = 2,
@@ -112,19 +119,48 @@ class ClientConRicambio:
         self._refresh_ogni = max(1, refresh_ogni)
         self._client = client_factory()
         self._richieste = 0
+        # Stato di navigazione della sessione corrente: vedi get() sotto.
+        # Vive qui (non in RateLimitedClient) perche' e' questa classe a
+        # possedere il concetto di "sessione" -- e' lei che decide quando un
+        # client va ricostruito da zero.
+        self._prima_richiesta = True
+        self._url_precedente: str | None = None
 
     def get(self, url: str, follow_redirects: bool | None = None) -> httpx.Response:
+        headers = None
+        if not self._prima_richiesta:
+            # SPOTICAR_HEADERS manda gia' "Sec-Fetch-Site: none" e nessun
+            # Referer, che e' cio' che un browser manda alla primissima
+            # richiesta di una navigazione (arrivo da fuori, o URL digitato).
+            # Muovendosi da una pagina all'altra dello stesso sito manda
+            # invece "same-origin" e un Referer verso la pagina di
+            # provenienza: ripetere "none" per migliaia di richieste di fila,
+            # come faceva questo client prima, e' un segnale che nessun
+            # browser vero produce. Misura e decisione del 05/09/2026
+            # (docs/FOLLOW-UP.md, "Header coerenti").
+            headers = {"Sec-Fetch-Site": "same-origin", "Referer": self._url_precedente}
         try:
-            return self._client.get(url, follow_redirects=follow_redirects)
+            return self._client.get(url, follow_redirects=follow_redirects, headers=headers)
         finally:
             # Nel finally, non dopo il return: un'eccezione (BlockedError
-            # compreso) non deve saltare il conteggio, altrimenti un client
-            # appena bloccato resterebbe in uso invece di essere ricambiato.
+            # compreso) non deve saltare il conteggio ne' l'aggiornamento
+            # dello stato di navigazione sotto, altrimenti un client appena
+            # bloccato resterebbe in uso invece di essere ricambiato, e la
+            # richiesta successiva ripeterebbe "none" come se questa non
+            # fosse mai partita.
+            self._prima_richiesta = False
+            self._url_precedente = url
             self._richieste += 1
             if self._richieste >= self._refresh_ogni:
                 self._client.close()
                 self._client = self._client_factory()
                 self._richieste = 0
+                # Un client ricostruito e' una sessione nuova agli occhi di
+                # Akamai: la prima richiesta della sessione nuova deve
+                # tornare a "none", coerente con un visitatore che non ha
+                # ancora navigato da nessuna parte.
+                self._prima_richiesta = True
+                self._url_precedente = None
 
     def close(self) -> None:
         self._client.close()

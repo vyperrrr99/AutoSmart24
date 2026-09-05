@@ -72,8 +72,22 @@ print(json.dumps({
     "concessionari_nuovi": risultato_rete.nuovi,
     "concessionari_disattivati": risultato_rete.disattivati,
     "concessionari_falliti": risultato_rete.falliti,
+    # Quanti concessionari hanno ricevuto latitudine/longitudine dal rivolo
+    # di questo giro (vedi CONCESSIONARI_COORDINATE_PER_GIRO in
+    # run_manager.py): il roster nasce dalla sola sitemap dal 05/09/2026, e
+    # questo e' l'unico dato che si recupera ancora con una richiesta per
+    # concessionario, a piccole dosi.
+    "coordinate_aggiornate": risultato_rete.coordinate_aggiornate,
     "rete_interrotta_da_blocchi": risultato_rete.interrotto_da_blocchi,
     "concessionari": esito.concessionari,
+    # Il tetto per giro (TETTO_CONCESSIONARI_PER_GIRO) puo' scegliere meno
+    # concessionari del totale attivo: questi tre campi dicono quanti erano
+    # in tutto, quanti questo giro ha tentato di visitare e quanti restano
+    # per i giri successivi, cosi' un giro parziale non si legge come un
+    # giro completo.
+    "concessionari_totali_attivi": esito.concessionari_totali_attivi,
+    "concessionari_selezionati": esito.concessionari_selezionati,
+    "concessionari_rimanenti": esito.concessionari_rimanenti,
     "pagine": esito.pagine,
     "annunci_nuovi": esito.nuovi,
     "prezzi_cambiati": esito.prezzi_cambiati,

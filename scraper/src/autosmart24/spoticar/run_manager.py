@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import SpoticarDealer, SpoticarListing, SpoticarPriceHistory
@@ -101,6 +101,20 @@ def _segnala_apertura_interruttore(breaker: "InterruttoreBlocchi", dove: str) ->
 # grande della rete ne ha poche decine. Serve a non restare in un ciclo se il
 # sito ripete la stessa pagina invece di finire.
 PAGINE_MASSIME_PER_CONCESSIONARIO = 60
+
+# Quanti concessionari (non pagine) visita al massimo il ciclo delle liste in
+# un giro.
+#
+# La rete ha 690 concessionari (sitemap_35.xml, misurato il 04/09/2026, vedi
+# rete.py) e un giro completo sono circa 1.350 pagine di lista: in un colpo
+# solo, da quattro ore in su. Deciso con l'utente di spalmarlo su sei riprese
+# nell'arco della giornata invece di una raffica (docs/FOLLOW-UP.md,
+# "Spalmare"): 690 / 6 = 115 concessionari a giro coprono l'intera rete in
+# esattamente sei giri, ne' di piu' ne' di meno. Il round-robin (vedi
+# `last_listed_at` sul modello SpoticarDealer, e l'ordinamento sotto) fa si'
+# che le sei riprese di una giornata tocchino concessionari diversi invece di
+# ripetere sempre gli stessi primi 115 in ordine di codice geografico.
+TETTO_CONCESSIONARI_PER_GIRO = 115
 
 # Quante schede di dettaglio si leggono al massimo in un giro.
 #
@@ -398,6 +412,28 @@ def applica_dettaglio(
             ref, dettaglio.dealer_geo_code,
         )
 
+    if geo_scrivibile:
+        # Nome, citta' e CAP arrivano gratis dal dataLayer di QUALUNQUE
+        # scheda di dettaglio del concessionario (edealerName/City/
+        # PostalCode): con il roster che ora nasce dalla sola sitemap (vedi
+        # aggiorna_rete), un concessionario nuovo non ha piu' questi tre
+        # campi finche' non arriva qui. Scritto PRIMA del controllo sul
+        # dettaglio vuoto sotto: l'anagrafica del concessionario non dipende
+        # da quanto la scheda dice sull'auto in se'.
+        #
+        # Solo se il concessionario ne e' ancora privo: un dettaglio
+        # successivo non deve sovrascrivere un'anagrafica gia' nota con una
+        # variante diversa dello stesso concessionario (es. maiuscole/minuscole
+        # diverse fra due schede).
+        concessionario = session.get(SpoticarDealer, dettaglio.dealer_geo_code)
+        if concessionario is not None:
+            if concessionario.name is None and dettaglio.dealer_name:
+                concessionario.name = dettaglio.dealer_name
+            if concessionario.city is None and dettaglio.dealer_city:
+                concessionario.city = dettaglio.dealer_city
+            if concessionario.zip_code is None and dettaglio.dealer_zip:
+                concessionario.zip_code = dettaglio.dealer_zip
+
     if _dettaglio_vuoto(dettaglio, geo_scrivibile=geo_scrivibile):
         return False
 
@@ -526,6 +562,17 @@ def marca_sparito(session: Session, ref: str, *, ora: dt.datetime) -> None:
 @dataclass
 class RisultatoGiro:
     concessionari: int = 0
+    # Quanti concessionari attivi esistono in tutto, e quanti ne ha scelti
+    # questo giro prima ancora di provare a contattarli (il tetto puo'
+    # sceglierne meno del totale, vedi TETTO_CONCESSIONARI_PER_GIRO). La
+    # differenza fra i due e' quanto resta per i giri successivi: deve finire
+    # nella riga JSON di stato, altrimenti un giro parziale si legge come un
+    # giro completo -- la stessa confusione ("recupero completo" nel log
+    # mentre 2.356 auto restavano non arricchite) gia' costata cara lato
+    # AutoScout24, qui raggiunta da un'altra porta.
+    concessionari_totali_attivi: int = 0
+    concessionari_selezionati: int = 0
+    concessionari_rimanenti: int = 0
     pagine: int = 0
     nuovi: int = 0
     prezzi_cambiati: int = 0
@@ -547,6 +594,7 @@ def esegui_giro(
     *,
     ora: dt.datetime,
     tetto_dettaglio: int = DETTAGLIO_PER_GIRO,
+    tetto_concessionari: int = TETTO_CONCESSIONARI_PER_GIRO,
     breaker: InterruttoreBlocchi | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> RisultatoGiro:
@@ -582,9 +630,27 @@ def esegui_giro(
     # passate.
     marche = _marche_del_giro(client)
 
+    esito.concessionari_totali_attivi = session.execute(
+        select(func.count())
+        .select_from(SpoticarDealer)
+        .where(SpoticarDealer.active.is_(True))
+    ).scalar_one()
+
     concessionari = list(
         session.execute(
-            select(SpoticarDealer.geo_code).where(SpoticarDealer.active.is_(True))
+            select(SpoticarDealer.geo_code)
+            .where(SpoticarDealer.active.is_(True))
+            # I concessionari mai visitati dal ciclo delle liste
+            # (last_listed_at NULL) vengono prima di tutti; a parita' di
+            # questo, i meno visitati di recente. E' cosi' che un tetto per
+            # giro (vedi TETTO_CONCESSIONARI_PER_GIRO) fa ruotare
+            # naturalmente su tutta la rete invece di fermarsi sempre agli
+            # stessi concessionari -- senza un cursore a file, che in questo
+            # stesso progetto ha gia' causato un incidente vero (2.356 auto
+            # saltate in silenzio): ordinare per un timestamp a database non
+            # puo' sviluppare lo stesso guasto, un file si'.
+            .order_by(SpoticarDealer.last_listed_at.asc().nullsfirst(), SpoticarDealer.geo_code)
+            .limit(tetto_concessionari)
         ).scalars()
     )
     if not marche:
@@ -600,6 +666,11 @@ def esegui_giro(
         )
         esito.falliti += 1
         concessionari = []
+
+    esito.concessionari_selezionati = len(concessionari)
+    esito.concessionari_rimanenti = max(
+        0, esito.concessionari_totali_attivi - esito.concessionari_selezionati
+    )
 
     for geo_code in concessionari:
         # Azzerato a ogni concessionario: se sopravvivesse al giro successivo,
@@ -672,6 +743,16 @@ def esegui_giro(
             continue
 
         esito.concessionari += 1
+        # Segna quando le pagine di lista di QUESTO concessionario sono state
+        # lette per l'ultima volta: e' cio' su cui si ordina la selezione qui
+        # sopra, il meccanismo che fa ruotare il tetto per giro su tutta la
+        # rete. Impostato solo qui, non nel ramo bloccato/fallito sopra: un
+        # concessionario non raggiunto deve restare in cima alla coda (poco
+        # o mai visitato) cosi' che il giro successivo lo ritenti presto,
+        # invece di aspettare un giro intero di round-robin.
+        riga_concessionario = session.get(SpoticarDealer, geo_code)
+        if riga_concessionario is not None:
+            riga_concessionario.last_listed_at = ora
         # Il terzo ciclo della funzione, isolato come gli altri due. Oggi
         # conferma_sparizione assorbe da sola blocchi, errori di stato e
         # errori di trasporto, quindi qui non dovrebbe risalire nulla: ma se
@@ -761,11 +842,28 @@ def esegui_giro(
 COMMIT_OGNI_RETE = 50
 
 
+# Quante pagine di concessionario si leggono al massimo a giro per recuperare
+# le coordinate (vedi sotto). Non e' una misura su Spoticar -- il blocco del
+# 05/09/2026 impedisce di rimisurare adesso senza rischiare di riattivarlo --
+# e' la cifra decisa con l'utente (docs/FOLLOW-UP.md, "Meno richieste"): con
+# 690 concessionari nella rete (sitemap_35.xml, misurato il 04/09/2026, vedi
+# rete.py) e mai piu' di venti richieste a giro, l'intera rete si rivede in
+# circa 690/20 = 35 giri -- con sei giri al giorno, meno di sei giorni per il
+# primo passaggio completo, e da li' in poi solo i concessionari nuovi
+# restano davvero senza coordinate per un po'. Nessuna raffica, mai.
+CONCESSIONARI_COORDINATE_PER_GIRO = 20
+
+
 @dataclass
 class RisultatoRete:
     nuovi: int = 0
     falliti: int = 0
     disattivati: int = 0
+    # Quanti concessionari hanno ricevuto latitudine/longitudine dal rivolo
+    # di questo giro (vedi CONCESSIONARI_COORDINATE_PER_GIRO). Separato da
+    # `nuovi`: un concessionario puo' essere geolocalizzato in un giro
+    # diverso da quello in cui e' comparso.
+    coordinate_aggiornate: int = 0
     interrotto_da_blocchi: bool = False
 
 
@@ -775,6 +873,7 @@ def aggiorna_rete(
     *,
     ora: dt.datetime,
     commit_ogni: int = COMMIT_OGNI_RETE,
+    tetto_coordinate: int = CONCESSIONARI_COORDINATE_PER_GIRO,
     breaker: InterruttoreBlocchi | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> RisultatoRete:
@@ -787,10 +886,18 @@ def aggiorna_rete(
     minuti -- e' successo esattamente qui, e senza una funzione richiamabile
     non si poteva scrivere una prova che fallisse prima della correzione.
 
-    L'interruttore (vedi `breaker`) copre solo il ciclo sui concessionari,
-    non la lettura della sitemap stessa: quest'ultima e' una sola richiesta,
-    non un ciclo che possa macinare all'infinito, quindi non ha un punto
-    naturale in cui "riprovare dopo una pausa" avrebbe senso.
+    Dal 05/09/2026 il roster nasce dalla SOLA sitemap: un concessionario
+    nuovo si inserisce con solo geo_code, url e le date, senza aprire la sua
+    pagina. Nome, citta' e CAP arrivano gratis dal dataLayer di qualunque
+    scheda di dettaglio di quel concessionario (vedi applica_dettaglio in
+    questo stesso modulo); le uniche informazioni davvero perse sono le
+    coordinate, recuperate qui sotto a rivolo (vedi `tetto_coordinate`) invece
+    che con una richiesta per ognuno dei 690 -- e' esattamente li' che il
+    round del 05/09/2026 e' caduto.
+
+    L'interruttore (vedi `breaker`) copre solo il rivolo delle coordinate,
+    non la lettura della sitemap (una sola richiesta, non un ciclo) ne' la
+    creazione del roster (pura scrittura a database, nessuna rete).
     """
     if breaker is None:
         breaker = InterruttoreBlocchi()
@@ -820,27 +927,12 @@ def aggiorna_rete(
             riga.last_seen_at = ora
             riga.active = True
         else:
-            try:
-                c = estrai_concessionario(client.get(url).text, url)
-                breaker.registra_successo()
-            except BlockedError:
-                # Un blocco su un concessionario non deve costare gli altri:
-                # si conta e si prosegue. Al giro successivo il geo non sara'
-                # ancora a database e verra' ritentato.
-                esito.falliti += 1
-                if breaker.registra_blocco():
-                    esito.interrotto_da_blocchi = True
-                    _segnala_apertura_interruttore(breaker, "sulle pagine dei concessionari")
-                    break
-                sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
-                continue
-            except (httpx.HTTPStatusError, httpx.TransportError):
-                esito.falliti += 1
-                continue
+            # Nessuna richiesta HTTP: l'unico dato certo a questo punto e'
+            # il codice geografico e l'URL che la sitemap dichiara. Il resto
+            # arriva da altrove (vedi la docstring sopra).
             session.add(
                 SpoticarDealer(
-                    geo_code=c.geo_code, name=c.name, city=c.city, zip_code=c.zip_code,
-                    latitude=c.latitude, longitude=c.longitude, url=c.url,
+                    geo_code=geo, url=url,
                     first_seen_at=ora, last_seen_at=ora, active=True,
                 )
             )
@@ -851,14 +943,60 @@ def aggiorna_rete(
 
     # I concessionari spariti dalla sitemap si disattivano, ma SOLO se il
     # giro della rete e' andato a buon fine per intero (sitemap letta, zero
-    # fallimenti, interruttore non scattato): su un elenco parziale si
-    # disattiverebbero in silenzio punti vendita vivi, che poi smetterebbero
-    # di essere visitati e i cui annunci resterebbero congelati per sempre.
+    # fallimenti): su un elenco parziale si disattiverebbero in silenzio
+    # punti vendita vivi, che poi smetterebbero di essere visitati e i cui
+    # annunci resterebbero congelati per sempre.
     if url_rete and esito.falliti == 0:
         for riga in session.query(SpoticarDealer).filter(SpoticarDealer.active.is_(True)):
             if riga.geo_code not in geo_visti:
                 riga.active = False
                 esito.disattivati += 1
         session.commit()
+
+    # Il rivolo delle coordinate: fino a `tetto_coordinate` concessionari
+    # ancora senza latitudine, i piu' vecchi (per prima comparsa) per primi,
+    # cosi' che in un mese l'intera rete si riempia senza mai una raffica
+    # (vedi il commento su CONCESSIONARI_COORDINATE_PER_GIRO).
+    da_geolocalizzare = session.execute(
+        select(SpoticarDealer.geo_code, SpoticarDealer.url)
+        .where(SpoticarDealer.active.is_(True), SpoticarDealer.latitude.is_(None))
+        .order_by(SpoticarDealer.first_seen_at.asc(), SpoticarDealer.geo_code.asc())
+        .limit(tetto_coordinate)
+    ).all()
+    for geo, url in da_geolocalizzare:
+        if not url:
+            continue
+        try:
+            c = estrai_concessionario(client.get(url).text, url)
+            breaker.registra_successo()
+        except BlockedError:
+            # Un blocco su un concessionario non deve costare gli altri, ma
+            # non conta come `falliti`: quel contatore governa se disattivare
+            # i concessionari spariti dalla sitemap qui sopra, e il rivolo
+            # delle coordinate non ha niente a che fare con quella domanda.
+            if breaker.registra_blocco():
+                esito.interrotto_da_blocchi = True
+                _segnala_apertura_interruttore(breaker, "sul rivolo delle coordinate")
+                break
+            sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
+            continue
+        except (httpx.HTTPStatusError, httpx.TransportError):
+            continue
+        concessionario = session.get(SpoticarDealer, geo)
+        if concessionario is None:
+            continue
+        concessionario.latitude = c.latitude
+        concessionario.longitude = c.longitude
+        # Gia' che si e' aperta la pagina, si riempiono anche nome/citta'/CAP
+        # se ancora mancanti -- stessa regola "solo se privo" usata in
+        # applica_dettaglio, per non sovrascrivere un dato gia' buono.
+        if concessionario.name is None and c.name:
+            concessionario.name = c.name
+        if concessionario.city is None and c.city:
+            concessionario.city = c.city
+        if concessionario.zip_code is None and c.zip_code:
+            concessionario.zip_code = c.zip_code
+        esito.coordinate_aggiornate += 1
+    session.commit()
 
     return esito
