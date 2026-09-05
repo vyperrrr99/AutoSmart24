@@ -1,5 +1,19 @@
 #!/usr/bin/env bash
-# Un giro completo sulla rete Spoticar. Da cron, una volta al giorno.
+# Un giro completo sulla rete Spoticar. SEI VOLTE AL GIORNO, ogni 4 ore.
+#
+# Non e' una preferenza: le costanti del modulo sono derivate da questa
+# cadenza. TETTO_CONCESSIONARI_PER_GIRO = 115 e' 690/6 e copre l'intera rete
+# in esattamente sei giri; DETTAGLIO_PER_GIRO = 300 e' quel che sta in ~1,5
+# ore al ritmo di 8-12 secondi a richiesta, con largo margine dentro una
+# finestra di 4 ore. A una sola ripresa al giorno la rete si rinfrescherebbe
+# ogni SEI giorni e la coda di dettaglio smaltirebbe 300 schede al giorno
+# invece di 1.800.
+#
+# LA PIANIFICAZIONE NON E' INSTALLATA DA QUESTO FILE. Non c'e' nessuna voce di
+# cron per questo script: va messa a parte e di proposito, quando si decide di
+# far partire la raccolta. Finche' non c'e', questo script gira solo a mano e
+# la cadenza qui sopra descrive cio' che il codice si aspetta, non cio' che
+# accade.
 #
 # Puo' girare in parallelo alla scansione AutoScout24: e' un altro host, quindi
 # non compete per il budget di richieste di autoscout24.it. Non usa il
@@ -22,6 +36,30 @@
 # primo giro.
 set -uo pipefail
 cd /home/vperrone/AutoSmart24 || exit 1
+
+# Un giro alla volta, mai due.
+#
+# Con sei riprese al giorno le finestre sono di 4 ore: un giro che sfora --
+# perche' il sito e' lento, perche' la coda di dettaglio e' piu' lunga del
+# previsto, perche' le pause dopo un blocco si sommano -- incontrerebbe il
+# successivo. Due processi che raccolgono insieme dallo stesso IP raddoppiano
+# la frequenza di richieste su spoticar.it, che e' il modo piu' rapido per
+# tornare bloccati: e' esattamente il guasto da cui questo giro sta uscendo.
+# Nessun'altra guardia lo impedisce -- il BrandRunGuard e' di AutoScout24 e
+# qui non c'e'.
+#
+# `flock -n` prende il lucchetto o rinuncia subito. Si esce con 0 e senza
+# scrivere nel registro: un giro saltato perche' il precedente e' ancora in
+# corso non e' un fallimento, e segnarlo come tale sporcherebbe proprio la
+# serie storica su cui si leggono i blocchi. Il messaggio resta sul log di
+# cron, dove un operatore lo trova se comincia a comparire spesso -- e se
+# comincia a comparire spesso, vuol dire che i tetti per giro vanno abbassati.
+LUCCHETTO=stato/spoticar-giro.lock
+exec 9>"$LUCCHETTO" || exit 1
+if ! flock -n 9; then
+  echo "$(date '+%d/%m %H:%M') giro Spoticar saltato: il precedente e' ancora in corso"
+  exit 0
+fi
 
 REGISTRO=stato/spoticar-giri.jsonl
 

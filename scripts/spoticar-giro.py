@@ -30,7 +30,9 @@ from autosmart24.spoticar.accoppiamento import (  # noqa: E402
     deduci_mappa_concessionari, passata_larga, passata_stretta,
 )
 from autosmart24.spoticar.client import ClientConRicambio, crea_client_factory  # noqa: E402
-from autosmart24.spoticar.run_manager import aggiorna_rete, esegui_giro  # noqa: E402
+from autosmart24.spoticar.run_manager import (  # noqa: E402
+    InterruttoreBlocchi, aggiorna_rete, esegui_giro,
+)
 
 ora = dt.datetime.utcnow()
 engine = make_engine(os.environ["DATABASE_URL"])
@@ -47,12 +49,23 @@ sessione = make_session_factory(engine)()
 client_factory, rate_controller = crea_client_factory()
 client = ClientConRicambio(client_factory)
 
-# 1. La rete. Le pagine dei concessionari si leggono solo alla prima comparsa:
-#    fino a ~690 richieste una volta sola, poi zero.
-risultato_rete = aggiorna_rete(sessione, client, ora=ora)
+# UN SOLO interruttore per l'intero giro, costruito qui e passato a entrambe
+# le fasi di rete. Senza passarlo, aggiorna_rete ed esegui_giro se ne
+# costruivano uno per uno: su un sito che ci sta rifiutando in modo sistemico
+# il giro riscopriva lo stesso blocco da capo a ogni fase, ogni volta
+# ripartendo da zero blocchi consecutivi e macinando fino alla soglia prima
+# di fermarsi. I blocchi contano dove capitano -- sitemap, pannello delle
+# faccette, liste, sparizioni, dettagli -- perche' sono lo stesso sito che
+# dice di no allo stesso processo.
+interruttore = InterruttoreBlocchi()
+
+# 1. La rete: una sola richiesta, la sitemap. Il roster nasce da li' e
+#    l'anagrafica dei concessionari (nome, citta', CAP, coordinate) si riempie
+#    man mano che si leggono le schede di dettaglio.
+risultato_rete = aggiorna_rete(sessione, client, ora=ora, breaker=interruttore)
 
 # 2. Il giro sulle liste, le sparizioni e la coda di dettaglio.
-esito = esegui_giro(sessione, client, ora=ora)
+esito = esegui_giro(sessione, client, ora=ora, breaker=interruttore)
 
 # 3. L'accoppiamento, nell'ordine: larga, mappa, stretta. La mappa nasce dai
 #    match della larga, quindi la stretta non puo' precederla. Pura SQL: gira
@@ -72,19 +85,15 @@ print(json.dumps({
     "concessionari_nuovi": risultato_rete.nuovi,
     "concessionari_disattivati": risultato_rete.disattivati,
     "concessionari_falliti": risultato_rete.falliti,
-    # Quanti concessionari hanno ricevuto latitudine/longitudine dal rivolo
-    # di questo giro (vedi CONCESSIONARI_COORDINATE_PER_GIRO in
-    # run_manager.py): il roster nasce dalla sola sitemap dal 05/09/2026, e
-    # questo e' l'unico dato che si recupera ancora con una richiesta per
-    # concessionario, a piccole dosi.
-    "coordinate_aggiornate": risultato_rete.coordinate_aggiornate,
     "rete_interrotta_da_blocchi": risultato_rete.interrotto_da_blocchi,
     "concessionari": esito.concessionari,
     # Il tetto per giro (TETTO_CONCESSIONARI_PER_GIRO) puo' scegliere meno
     # concessionari del totale attivo: questi tre campi dicono quanti erano
     # in tutto, quanti questo giro ha tentato di visitare e quanti restano
     # per i giri successivi, cosi' un giro parziale non si legge come un
-    # giro completo.
+    # giro completo. `rimanenti` conta i non completati, non i non
+    # selezionati: un giro fermato a meta' lascia indietro anche una parte di
+    # quelli che aveva scelto.
     "concessionari_totali_attivi": esito.concessionari_totali_attivi,
     "concessionari_selezionati": esito.concessionari_selezionati,
     "concessionari_rimanenti": esito.concessionari_rimanenti,
