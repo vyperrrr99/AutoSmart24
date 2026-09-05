@@ -197,7 +197,12 @@ def test_un_concessionario_bloccato_non_ferma_gli_altri(db_session):
     # Un blocco isolato (sotto la soglia di default) non deve fermare il
     # giro: attende e prosegue con gli altri concessionari.
     assert esito.interrotto_da_blocchi is False
-    assert pause == [PAUSA_DOPO_BLOCCO_SECONDI], "un blocco isolato deve comunque guadagnare una pausa"
+    assert pause == [PAUSA_DOPO_BLOCCO_SECONDI], (
+        "un blocco isolato deve passare per il punto di attesa una volta sola: "
+        "il valore oggi e' zero (il ricambio del client scioglie il blocco "
+        "all'istante, misurato il 05/09/2026) ma il percorso deve restare, "
+        "perche' e' li' che si rimetterebbe un'attesa se servisse"
+    )
     # Il concessionario bloccato non deve comparire come se fosse stato letto
     # con successo: solo quello raggiungibile conta come "visto".
     assert db_session.get(SpoticarListing, "1202504156") is not None
@@ -241,6 +246,8 @@ def test_linterruttore_si_apre_dopo_blocchi_consecutivi_sul_ciclo_di_lista(db_se
     assert terza_rotta.called is False, "il terzo concessionario non doveva essere contattato"
     # Il primo blocco (sotto soglia) guadagna una pausa; il secondo e' la
     # transizione che apre l'interruttore e ferma tutto subito, senza pausa.
+    # Una sola attesa, non una per richiesta fallita. Vedi il commento sopra
+    # sul perche' il valore sia zero.
     assert pause == [PAUSA_DOPO_BLOCCO_SECONDI]
 
 

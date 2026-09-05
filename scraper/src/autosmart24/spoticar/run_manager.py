@@ -52,20 +52,31 @@ ClientSpoticar = RateLimitedClient | ClientConRicambio
 # giri (quante volte scatta, dopo quanti blocchi).
 BLOCCHI_CONSECUTIVI_MASSIMI = 5
 
-# Quanto attendere dopo UN blocco prima di riprovare, cosi' che un blocco
-# isolato non si trasformi subito in una sequenza che fa scattare
-# l'interruttore sopra.
+# Quanto attendere dopo UN blocco prima di riprovare.
 #
-# Misurato il 05/09/2026: un blocco osservato su spoticar.it non e'
-# permanente, si libera da solo dopo un certo tempo (in un esperimento
-# successivo allo stesso blocco, 24 richieste consecutive a URL distinti sono
-# tutte tornate 200 dopo un'attesa). Quella prova pero' non ha misurato QUANTO
-# tempo di pausa serva a liberare il blocco, solo che una pausa aiuta: i tre
-# minuti qui sotto sono scelti per stare dentro "qualche minuto", non
-# calibrati su un numero osservato. Se un giro futuro registra quanti minuti
-# servono davvero, questo valore va aggiornato con quella misura, non con
-# un'altra supposizione.
-PAUSA_DOPO_BLOCCO_SECONDI = 180
+# Zero, e non e' una svista.
+#
+# La versione precedente attendeva tre minuti, con un commento che ammetteva
+# di non aver misurato se servissero: l'esperimento di allora (24 richieste
+# riuscite dopo un'attesa) non separava "ha aiutato il tempo" da "ha aiutato
+# il client nuovo", perche' erano cambiati entrambi.
+#
+# Misurato il 05/09/2026, separando le due cose. Un client fa 16 richieste e
+# alla 17a prende 403; un client NUOVO, creato subito dopo nello stesso
+# processo e senza alcuna attesa, ne fa altre 6 tutte a 200. Il blocco e'
+# quindi legato alla sessione, e il ricambio del client lo scioglie
+# all'istante: l'attesa non serviva a nulla.
+#
+# Costava moltissimo. Il giro delle 16:22 ha letto UN concessionario e poi si
+# e' fermato venti minuti, pagando tre minuti a ogni recupero che ne costava
+# zero.
+#
+# Non serve nemmeno una pausa simbolica: il client attende comunque 8-12
+# secondi prima di ogni richiesta, e se un giorno il ricambio smettesse di
+# funzionare (un blocco vero sull'indirizzo, non sulla sessione)
+# l'interruttore se ne accorge dopo cinque blocchi consecutivi, cioe' meno di
+# un minuto.
+PAUSA_DOPO_BLOCCO_SECONDI = 0
 
 
 class InterruttoreBlocchi:
