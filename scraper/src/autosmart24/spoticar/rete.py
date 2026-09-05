@@ -91,6 +91,20 @@ def _reale(valore) -> float | None:
 
 
 def estrai_concessionario(html: str, url: str) -> Concessionario:
+    """Legge la pagina di un concessionario.
+
+    NESSUN percorso del giro chiama piu' questa funzione dal 05/09/2026: le
+    pagine dei concessionari non si aprono piu' (erano le 690 richieste su cui
+    il primo giro e' caduto dietro Akamai) e tutta l'anagrafica -- nome,
+    citta', CAP e coordinate -- si legge dalle schede di dettaglio, che il
+    giro apre comunque (vedi applica_dettaglio in run_manager.py).
+
+    Resta qui, con i suoi test, per due motivi: e' il lettore di quella pagina
+    se un giorno servisse guardarla a mano per diagnosi, ed e' dove sta
+    scritta la convenzione sugli assi (x = longitudine, y = latitudine) che
+    dettaglio.py ripete. Non e' morta per distrazione: e' tenuta di
+    proposito, e questo commento e' la ragione.
+    """
     geo = geo_code_da_url(url) or ""
 
     citta = cap = None

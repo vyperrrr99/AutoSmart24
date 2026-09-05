@@ -141,11 +141,27 @@ Ordine di intervento deciso con l'utente:
    arrivato dal nulla" migliaia di volte; un browser manda `same-origin` e un
    `Referer` navigando dentro il sito.
 3. **Ritmo dichiarato dal sito.** Il loro robots.txt chiede `Crawl-delay: 10`
-   ai crawler che nomina; noi andiamo a 3-8 secondi.
+   ai crawler che nomina; andavamo a 3-8 secondi, ora a 8-12 (media 10, quindi
+   sotto la soglia circa meta' delle volte e sopra l'altra meta').
 4. **Spalmare.** ~1.350 pagine di lista in sei riprese nell'arco della giornata
    invece che in una raffica di quattro ore.
-5. Interruttore sui blocchi consecutivi, backoff adattivo, rinnovo sessione
-   (in lavorazione).
+5. Interruttore sui blocchi consecutivi, backoff adattivo, rinnovo sessione.
+
+**Fatto il 05/09/2026, dopo la revisione**: interruttore condiviso da tutte le
+fasi del giro (prima ognuna se ne costruiva uno e il blocco veniva riscoperto
+tre volte); **ricambio del client HTTP a ogni blocco** e ogni 5 richieste
+invece che ogni 30. Quest'ultimo e' l'unico adattamento che le misure sopra
+sostengono davvero: 7 richieste passano e poi arriva 403, quindi una soglia a
+30 non poteva mai scattare prima di un blocco, e "un processo nuovo dopo un
+blocco riparte subito" dice che a essere rifiutata e' la sessione (i cookie
+`ak_bmsc`/`bm_sv`), non l'IP. La pausa di tre minuti restituiva alla richiesta
+successiva lo stesso barattolo di cookie appena respinto.
+
+Le coordinate dei concessionari non erano perse dal punto 1: stanno nel blocco
+`drupal-settings-json` di ogni scheda di dettaglio (`field_pdv_coord_x` =
+longitudine, `_y` = latitudine), accanto al `voRefbase` che gia' leggevamo. Il
+"rivolo" di venti pagine di concessionario a giro e' stato tolto: ora il giro
+non apre **nessuna** pagina di concessionario.
 
 **Proxy: solo come ultima risorsa.** **Playwright: piano B**, eventualmente
 come scraper separato, se i punti sopra non bastano.

@@ -43,12 +43,25 @@ diversi che a una politica di prezzo differenziata. È un'ipotesi, e
 | colonna | tipo | contenuto |
 |---|---|---|
 | `geo_code` | varchar(16) PK | codice del sito, es. `0000114856` |
-| `name` | varchar(256) | ragione sociale, senza il suffisso " a CITTÀ" del titolo |
-| `city`, `zip_code` | varchar | dall'indirizzo della pagina |
-| `latitude`, `longitude` | float | coordinate del punto vendita |
-| `url` | varchar(512) | pagina sul sito |
+| `name` | varchar(256) | ragione sociale come la scrive il dataLayer della scheda auto (`edealerName`), **tutta minuscola**: es. `spoticar stellantis &you sesto san giovanni`. Non ha il suffisso " a CITTÀ" del titolo di pagina — quel suffisso non c'è proprio in questa sorgente |
+| `city`, `zip_code` | varchar | dal dataLayer della scheda auto (`edealerCity`, `edealerPostalCode`), anche questi minuscoli |
+| `latitude`, `longitude` | float | coordinate del punto vendita, dalle impostazioni Drupal della scheda auto |
+| `url` | varchar(512) | pagina sul sito, dalla sitemap |
 | `first_seen_at`, `last_seen_at` | timestamp | |
 | `active` | boolean | falso se sparito dalla sitemap |
+
+> **L'anagrafica si riempie strada facendo, non tutta insieme.** Dal
+> 05/09/2026 il roster nasce dalla **sola sitemap**: un punto vendita nuovo
+> compare con `geo_code`, `url` e le date, e tutto il resto — nome, città,
+> CAP, coordinate — resta `NULL` finché il giro non legge una scheda di
+> dettaglio di quel concessionario. Le auto di quel punto vendita ci sono già
+> da subito (l'attribuzione viene dall'URL della lista, non dall'anagrafica);
+> è la riga in `spoticar_dealers` a completarsi dopo. Se aggregate per nome,
+> **usate `geo_code` come chiave e trattate `name` come un'etichetta che può
+> ancora mancare**. Il motivo è che il sito sta dietro Akamai e ci ha bloccati
+> aprendo 690 pagine di concessionario in fila: quelle pagine non si aprono
+> più, e i dati che davano si prendono gratis da schede che il giro legge
+> comunque.
 
 ### `spoticar_listings` — le auto
 
@@ -141,7 +154,7 @@ WHERE m.broken_at IS NULL AND (s.status = 'disappeared' OR l.status <> 'active')
 
 ## 4. Come nasce un accoppiamento, e quanto fidarsi
 
-Due passate, ogni notte.
+Due passate, a ogni giro (sei volte al giorno, vedi §6).
 
 **Larga** (`confidence` 0.9). Ignora il venditore e accoppia su
 `marca + modello + mese d'immatricolazione + chilometraggio esatto`. Misurato:
@@ -185,19 +198,28 @@ significativo.
 mappare due concessionari, 500 km di tolleranza nella passata stretta: numeri
 scelti a tavolino, da rivedere quando ci saranno dati.
 
-**Il primo giro riempie le tabelle in più notti.** Le liste si leggono tutte
-ogni giro, ma il dettaglio ha un tetto di 2.000 pagine per notte: l'arretrato
-iniziale di 16.200 auto si smaltisce in circa otto notti. Fino ad allora
-`detail_scraped` sarà falso per molte auto, e targa, dotazioni e data esatta
-mancheranno. Le colonne dalla lista — prezzo compreso — ci sono da subito.
+**Il primo riempimento prende giorni, e le liste non si leggono tutte ogni
+giro.** Ogni giro visita al massimo 115 concessionari su 690 (il resto arriva
+ai giri successivi, a rotazione) e legge al massimo 300 schede di dettaglio.
+Con sei giri al giorno la rete si rivede una volta al giorno e l'arretrato
+iniziale di 16.200 dettagli si smaltisce in circa nove giorni. Fino ad allora
+`detail_scraped` sarà falso per molte auto, e targa, dotazioni, data esatta e
+l'anagrafica di parecchi concessionari mancheranno. Le colonne dalla lista —
+prezzo compreso — ci sono dal primo giro che tocca quel concessionario.
 
 ---
 
 ## 6. Quando gira
 
-Un giro al giorno, alle 03:30, indipendente dalla scansione AutoScout24: è un
-altro sito, quindi non compete per il budget di richieste. Circa 2.100
-richieste, meno di un giro Fiat.
+Sei giri al giorno, ogni 4 ore, indipendenti dalla scansione AutoScout24: è un
+altro sito, quindi non compete per il budget di richieste. Circa 540 richieste
+per giro (una sitemap, un pannello dei filtri, ~230 pagine di lista, fino a
+300 schede di dettaglio), a 8-12 secondi l'una: circa un'ora e mezza dentro
+una finestra di quattro. Un lucchetto impedisce a due giri di sovrapporsi.
+
+Al 05/09/2026 la pianificazione **non è ancora installata**: lo script esiste
+e gira a mano, la voce di cron si aggiunge quando si decide di far partire la
+raccolta.
 
 L'esito di ogni giro finisce in `stato/spoticar-giri.jsonl`, una riga JSON per
 esecuzione, con i contatori `bloccati` e `falliti` separati — un blocco e un
