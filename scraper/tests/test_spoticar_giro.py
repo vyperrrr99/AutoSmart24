@@ -129,7 +129,7 @@ def _annuncio_preesistente(session, ref, geo):
 
 
 @respx.mock
-def test_il_giro_legge_le_liste_e_si_ferma_a_pagina_vuota(db_session):
+def test_il_giro_legge_le_liste_e_si_ferma_al_conteggio_dichiarato(db_session):
     _concessionario(db_session)
     db_session.commit()
     _rotta_faccette()
@@ -150,7 +150,11 @@ def test_il_giro_legge_le_liste_e_si_ferma_a_pagina_vuota(db_session):
     db_session.commit()
 
     assert esito.concessionari == 1
-    assert esito.pagine == 2
+    # Una pagina sola: la prima dichiara il conteggio, e con una manciata di
+    # auto non c'e' una seconda pagina da chiedere. Non si aspetta piu' una
+    # pagina vuota per fermarsi -- misurato il 05/09/2026, il sito non ne
+    # manda: oltre l'ultima pagina rende di nuovo l'ultima disponibile.
+    assert esito.pagine == 1
     assert esito.nuovi == 1
     riga = db_session.get(SpoticarListing, "1202504156")
     # La separazione viene dal pannello globale: la pagina del concessionario
@@ -158,6 +162,33 @@ def test_il_giro_legge_le_liste_e_si_ferma_a_pagina_vuota(db_session):
     # qui brand sarebbe "Renault Clio" e model None.
     assert riga.brand == "Renault"
     assert riga.model == "Clio"
+
+
+@respx.mock
+def test_una_pagina_ripetuta_non_fa_macinare_il_ciclo(db_session):
+    # Il difetto vero del 05/09/2026, che nessun test coglieva perche' tutti
+    # simulavano una pagina vuota che il sito non manda mai. Su un
+    # concessionario con poche auto, ?page=2, ?page=3 e perfino ?page=30
+    # restituiscono le stesse identiche schede della prima. Senza una guardia
+    # il ciclo arriva al tetto di 60 pagine: dieci minuti per concessionario,
+    # rileggendo sempre le stesse auto.
+    #
+    # Qui il conteggio dichiarato e' tolto apposta, cosi' il test verifica la
+    # SECONDA rete di sicurezza -- "nessuna referenza nuova" -- e non la prima.
+    _concessionario(db_session)
+    db_session.commit()
+    _rotta_faccette()
+    senza_conteggio = PAGINA.replace('"count":2', '"conteggio_assente":0')
+    respx.get(url__regex=rf"{BASE_URL}/trova-veicoli-usati/0000114856.*").mock(
+        return_value=httpx.Response(200, text=senza_conteggio)
+    )
+
+    esito = esegui_giro(db_session, _istantaneo(), ora=ORA, tetto_dettaglio=0)
+    db_session.commit()
+
+    # Due: la prima porta le schede, la seconda le ripete e fa uscire. Non 60.
+    assert esito.pagine == 2, "il ciclo deve accorgersi che la pagina si ripete"
+    assert esito.nuovi == 1
 
 
 @respx.mock

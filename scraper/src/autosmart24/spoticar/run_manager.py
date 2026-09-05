@@ -15,6 +15,7 @@ from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
 from autosmart24.spoticar.client import BASE_URL, ClientConRicambio
 from autosmart24.spoticar.dettaglio import SchedaDettaglio, estrai_dettaglio
 from autosmart24.spoticar.lista import (
+    estrai_conteggio,
     SchedaLista, estrai_marche_dichiarate, estrai_schede, separa_marca_modello,
 )
 from autosmart24.spoticar.rete import (
@@ -122,6 +123,7 @@ def _segnala_apertura_interruttore(breaker: "InterruttoreBlocchi", dove: str) ->
 # Oltre questo numero di pagine per concessionario qualcosa non torna: il piu'
 # grande della rete ne ha poche decine. Serve a non restare in un ciclo se il
 # sito ripete la stessa pagina invece di finire.
+SCHEDE_PER_PAGINA = 12  # misurato: 12 schede per pagina di lista
 PAGINE_MASSIME_PER_CONCESSIONARIO = 60
 
 # Quanti concessionari (non pagine) visita al massimo il ciclo delle liste in
@@ -775,15 +777,44 @@ def esegui_giro(
         # in giro.
         visti: set[str] = set()
         try:
+            # Quante pagine leggere. NON si puo' aspettare una pagina vuota:
+            # misurato il 05/09/2026, una pagina oltre l'ultima non torna
+            # vuota, torna di nuovo l'ultima disponibile. Su un concessionario
+            # con 5 auto, `?page=2`, `?page=3` e perfino `?page=30` rendono
+            # sempre le stesse 5 schede -- quindi `if not schede: break` non
+            # scatta mai e il ciclo macina fino al tetto, dieci minuti per
+            # concessionario, rileggendo sempre le stesse auto. E' esattamente
+            # cio' che ha fatto il giro delle 17:00.
+            #
+            # Si usa il conteggio che la pagina dichiara, e come rete di
+            # sicurezza si esce appena una pagina non porta nemmeno una
+            # referenza nuova: se un giorno il conteggio sparisse o mentisse,
+            # il secondo controllo regge lo stesso.
+            pagine_da_leggere = PAGINE_MASSIME_PER_CONCESSIONARIO
             for pagina in range(1, PAGINE_MASSIME_PER_CONCESSIONARIO + 1):
+                if pagina > pagine_da_leggere:
+                    break
                 url = f"{BASE_URL}/trova-veicoli-usati/{geo_code}"
                 if pagina > 1:
                     url = f"{url}?page={pagina}"
                 risposta = client.get(url)
                 breaker.registra_successo()
                 esito.pagine += 1
+                if pagina == 1:
+                    dichiarate = estrai_conteggio(risposta.text)
+                    if dichiarate is not None:
+                        pagine_da_leggere = min(
+                            PAGINE_MASSIME_PER_CONCESSIONARIO,
+                            max(1, -(-dichiarate // SCHEDE_PER_PAGINA)),
+                        )
                 schede = estrai_schede(risposta.text)
                 if not schede:
+                    break
+                if pagina > 1 and all(s.ref in visti for s in schede):
+                    # Nessuna referenza nuova: il sito ci ha ridato una pagina
+                    # gia' letta invece di finire. Riscriverle non cambierebbe
+                    # nulla ma costerebbe una richiesta per ogni pagina fino
+                    # al tetto.
                     break
                 nuovi, cambiati = aggiorna_annunci(
                     session, schede, geo_code, marche, ora=ora
