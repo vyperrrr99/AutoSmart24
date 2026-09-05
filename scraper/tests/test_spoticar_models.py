@@ -107,3 +107,28 @@ def test_un_accoppiamento_registra_metodo_e_confidenza(db_session):
     assert m.broken_at is None
     mappa = db_session.query(SpoticarDealerMap).one()
     assert mappa.match_count == 7
+
+
+def test_la_targa_accetta_i_codici_interni_del_sito(db_session):
+    # Misurato il 05/09/2026: per alcune auto il campo "Targa" della scheda non
+    # contiene una targa (7 caratteri) ma un codice interno di stock da 17,
+    # "A1000000002403616", che il sito replica anche nel numero di telaio.
+    #
+    # Con varchar(16) il commit della coda di dettaglio falliva e il giro
+    # moriva per intero, portandosi dietro anche l'accoppiamento -- che e' solo
+    # SQL e avrebbe lavorato benissimo sui 2.507 annunci gia' raccolti.
+    #
+    # Non si filtra il valore: quello che il sito scrive li' e' un dato, e
+    # scartarlo perche' non somiglia a una targa nasconderebbe che esistono
+    # schede fatte cosi'.
+    db_session.add(
+        SpoticarListing(
+            ref="1002463032", url="/x", brand="Fiat",
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+            status="active", detail_scraped=True,
+            plate="A1000000002403616", vin_partial="A10......02403616",
+        )
+    )
+    db_session.commit()
+
+    assert db_session.get(SpoticarListing, "1002463032").plate == "A1000000002403616"

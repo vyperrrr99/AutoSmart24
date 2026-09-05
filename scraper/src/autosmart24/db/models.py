@@ -268,7 +268,12 @@ class SpoticarListing(Base):
     disappeared_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     detail_scraped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
-    plate: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 32 e non 16: misurato il 05/09/2026, per alcune auto il sito non mette
+    # una targa in questo campo ma un codice interno di stock da 17 caratteri
+    # (es. "A1000000002403616", replicato anche nel telaio). Con varchar(16)
+    # l'intero giro moriva sul commit della coda di dettaglio, portandosi
+    # dietro anche l'accoppiamento che non c'entrava nulla.
+    plate: Mapped[str | None] = mapped_column(String(32), nullable=True)
     vin_partial: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Non e' un doppione di `first_registration` qui sopra: quella e' il mese
     # dichiarato nella scheda di lista ("05-2024"), normalizzato al primo del

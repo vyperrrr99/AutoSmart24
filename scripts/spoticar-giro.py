@@ -19,6 +19,7 @@ esegue questo script. In quest'ordine.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import json
 import os
 import sys
@@ -31,7 +32,7 @@ from autosmart24.spoticar.accoppiamento import (  # noqa: E402
 )
 from autosmart24.spoticar.client import ClientConRicambio, crea_client_factory  # noqa: E402
 from autosmart24.spoticar.run_manager import (  # noqa: E402
-    InterruttoreBlocchi, aggiorna_rete, esegui_giro,
+    InterruttoreBlocchi, RisultatoGiro, aggiorna_rete, esegui_giro,
 )
 
 ora = dt.datetime.utcnow()
@@ -65,7 +66,27 @@ interruttore = InterruttoreBlocchi()
 risultato_rete = aggiorna_rete(sessione, client, ora=ora, breaker=interruttore)
 
 # 2. Il giro sulle liste, le sparizioni e la coda di dettaglio.
-esito = esegui_giro(sessione, client, ora=ora, breaker=interruttore)
+#
+# Avvolto perche' un guasto qui non deve portarsi dietro l'accoppiamento, che
+# e' solo SQL e non dipende dalla rete. Il 05/09/2026 e' successo esattamente
+# questo: un valore da 17 caratteri in una colonna varchar(16) ha fatto
+# fallire il commit della coda di dettaglio, e il giro e' morto portandosi
+# via anche le due passate -- che avrebbero lavorato benissimo sui 2.507
+# annunci gia' raccolti e committati.
+#
+# Si cattura Exception e non un tipo preciso apposta: cio' che questo blocco
+# protegge non e' un errore noto, sono quelli che non abbiamo ancora visto.
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("spoticar-giro")
+
+guasto_del_giro = None
+try:
+    esito = esegui_giro(sessione, client, ora=ora, breaker=interruttore)
+except Exception as exc:  # noqa: BLE001 -- vedi sopra
+    guasto_del_giro = f"{type(exc).__name__}: {exc}"
+    logger.exception("Spoticar: il giro si e' interrotto, l'accoppiamento prosegue")
+    sessione.rollback()
+    esito = RisultatoGiro()
 
 # 3. L'accoppiamento, nell'ordine: larga, mappa, stretta. La mappa nasce dai
 #    match della larga, quindi la stretta non puo' precederla. Pura SQL: gira
@@ -104,6 +125,7 @@ print(json.dumps({
     "arricchiti": esito.arricchiti,
     "bloccati": esito.bloccati,
     "senza_filtro": esito.senza_filtro,
+    "guasto": guasto_del_giro,
     "falliti": esito.falliti,
     "giro_interrotto_da_blocchi": esito.interrotto_da_blocchi,
     "match_larghi": larghi,
