@@ -47,6 +47,15 @@ class SchedaDettaglio:
     dealer_name: str | None = None
     dealer_city: str | None = None
     dealer_zip: str | None = None
+    # Le coordinate del punto vendita, dallo stesso blocco Drupal da cui si
+    # legge voRefbase. C'erano da sempre e nessuno le leggeva: fino al
+    # 05/09/2026 il giro apriva una pagina di concessionario apposta per
+    # prenderle, e la docstring di aggiorna_rete dichiarava che erano l'unica
+    # cosa persa rinunciando a quelle pagine. Era falso contro il fixture di
+    # questo stesso progetto (tests/fixtures/spoticar/dettaglio.html, dove
+    # field_pdv_coord_x/_y stanno accanto a voRefbase).
+    dealer_latitude: float | None = None
+    dealer_longitude: float | None = None
 
 
 def _json_o_niente(testo: str) -> dict | list | None:
@@ -60,6 +69,13 @@ def _intero(valore) -> int | None:
     try:
         return int(str(valore).strip())
     except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _reale(valore) -> float | None:
+    try:
+        return float(valore)
+    except (TypeError, ValueError):
         return None
 
 
@@ -109,4 +125,12 @@ def estrai_dettaglio(html: str) -> SchedaDettaglio:
         dealer_name=dl.get("edealerName") or None,
         dealer_city=dl.get("edealerCity") or None,
         dealer_zip=str(dl.get("edealerPostalCode")) if dl.get("edealerPostalCode") else None,
+        # x = longitudine, y = latitudine: l'ordine OPPOSTO a quello in cui si
+        # scrivono di solito. Verificato sul fixture reale (Sesto San
+        # Giovanni, MI): field_pdv_coord_x = 9.220013 e field_pdv_coord_y =
+        # 45.5319031, che sono rispettivamente longitudine e latitudine di
+        # quella zona. Invertirle metterebbe i concessionari italiani in
+        # Somalia. Stessa convenzione, e stesso avvertimento, in rete.py.
+        dealer_latitude=_reale(drupal.get("field_pdv_coord_y")),
+        dealer_longitude=_reale(drupal.get("field_pdv_coord_x")),
     )

@@ -18,8 +18,7 @@ from autosmart24.spoticar.lista import (
     SchedaLista, estrai_marche_dichiarate, estrai_schede, separa_marca_modello,
 )
 from autosmart24.spoticar.rete import (
-    SITEMAP_CONCESSIONARI, concessionari_dalla_sitemap, estrai_concessionario,
-    estrai_url_concessionari,
+    SITEMAP_CONCESSIONARI, concessionari_dalla_sitemap, estrai_url_concessionari,
 )
 
 logger = logging.getLogger(__name__)
@@ -159,8 +158,9 @@ def _dettaglio_vuoto(dettaglio: SchedaDettaglio, *, geo_scrivibile: bool) -> boo
 
     Guarda solo i campi che `applica_dettaglio` scrive davvero (non `ref`,
     che e' solo un riscontro di quale annuncio si e' letto; non
-    `dealer_name`/`dealer_city`/`dealer_zip`, che SpoticarListing non ha
-    come colonne e che quindi finiscono nel vuoto). Se il guardiano
+    `dealer_name`/`dealer_city`/`dealer_zip`/`dealer_latitude`/
+    `dealer_longitude`, che SpoticarListing non ha come colonne -- vanno
+    sull'anagrafica del concessionario, scritta prima e a parte). Se il guardiano
     accettasse come prova un campo che il percorso di scrittura scarta, una
     pagina che restituisce solo l'identita' del concessionario chiuderebbe
     la coda lasciando ogni campo veicolo vuoto per sempre -- lo stesso buco
@@ -413,13 +413,22 @@ def applica_dettaglio(
         )
 
     if geo_scrivibile:
-        # Nome, citta' e CAP arrivano gratis dal dataLayer di QUALUNQUE
-        # scheda di dettaglio del concessionario (edealerName/City/
-        # PostalCode): con il roster che ora nasce dalla sola sitemap (vedi
-        # aggiorna_rete), un concessionario nuovo non ha piu' questi tre
-        # campi finche' non arriva qui. Scritto PRIMA del controllo sul
-        # dettaglio vuoto sotto: l'anagrafica del concessionario non dipende
-        # da quanto la scheda dice sull'auto in se'.
+        # Nome, citta', CAP E COORDINATE arrivano gratis dai due blocchi JSON
+        # di QUALUNQUE scheda di dettaglio del concessionario
+        # (edealerName/City/PostalCode nel dataLayer, field_pdv_coord_x/_y
+        # nelle impostazioni Drupal): con il roster che ora nasce dalla sola
+        # sitemap (vedi aggiorna_rete), un concessionario nuovo non ha
+        # nessuno di questi campi finche' non arriva qui. Scritto PRIMA del
+        # controllo sul dettaglio vuoto sotto: l'anagrafica del
+        # concessionario non dipende da quanto la scheda dice sull'auto in
+        # se'.
+        #
+        # Le coordinate stavano in questo stesso blocco JSON da sempre: fino
+        # al 05/09/2026 il giro apriva una pagina di concessionario apposta
+        # per prenderle, a rivolo, credendo fossero l'unica cosa che si
+        # perdeva rinunciando a quelle pagine. Non era vero -- lo dice il
+        # fixture di questo stesso progetto -- e quel rivolo era l'ultima
+        # classe di richieste per-concessionario rimasta.
         #
         # Solo se il concessionario ne e' ancora privo: un dettaglio
         # successivo non deve sovrascrivere un'anagrafica gia' nota con una
@@ -433,6 +442,20 @@ def applica_dettaglio(
                 concessionario.city = dettaglio.dealer_city
             if concessionario.zip_code is None and dettaglio.dealer_zip:
                 concessionario.zip_code = dettaglio.dealer_zip
+            # Latitudine e longitudine si scrivono insieme o non si scrivono:
+            # una coppia a meta' e' un punto sbagliato sulla mappa, non un
+            # dato parziale. E solo se il valore c'e' davvero -- il rivolo che
+            # questo codice sostituisce assegnava `latitude` incondizionatamente
+            # e contava il concessionario come geolocalizzato anche quando il
+            # valore era None: un concessionario illeggibile teneva per sempre
+            # la testa della coda mentre il giro riferiva di averlo sistemato.
+            if (
+                concessionario.latitude is None
+                and dettaglio.dealer_latitude is not None
+                and dettaglio.dealer_longitude is not None
+            ):
+                concessionario.latitude = dettaglio.dealer_latitude
+                concessionario.longitude = dettaglio.dealer_longitude
 
     if _dettaglio_vuoto(dettaglio, geo_scrivibile=geo_scrivibile):
         return False
@@ -842,28 +865,11 @@ def esegui_giro(
 COMMIT_OGNI_RETE = 50
 
 
-# Quante pagine di concessionario si leggono al massimo a giro per recuperare
-# le coordinate (vedi sotto). Non e' una misura su Spoticar -- il blocco del
-# 05/09/2026 impedisce di rimisurare adesso senza rischiare di riattivarlo --
-# e' la cifra decisa con l'utente (docs/FOLLOW-UP.md, "Meno richieste"): con
-# 690 concessionari nella rete (sitemap_35.xml, misurato il 04/09/2026, vedi
-# rete.py) e mai piu' di venti richieste a giro, l'intera rete si rivede in
-# circa 690/20 = 35 giri -- con sei giri al giorno, meno di sei giorni per il
-# primo passaggio completo, e da li' in poi solo i concessionari nuovi
-# restano davvero senza coordinate per un po'. Nessuna raffica, mai.
-CONCESSIONARI_COORDINATE_PER_GIRO = 20
-
-
 @dataclass
 class RisultatoRete:
     nuovi: int = 0
     falliti: int = 0
     disattivati: int = 0
-    # Quanti concessionari hanno ricevuto latitudine/longitudine dal rivolo
-    # di questo giro (vedi CONCESSIONARI_COORDINATE_PER_GIRO). Separato da
-    # `nuovi`: un concessionario puo' essere geolocalizzato in un giro
-    # diverso da quello in cui e' comparso.
-    coordinate_aggiornate: int = 0
     interrotto_da_blocchi: bool = False
 
 
@@ -873,9 +879,7 @@ def aggiorna_rete(
     *,
     ora: dt.datetime,
     commit_ogni: int = COMMIT_OGNI_RETE,
-    tetto_coordinate: int = CONCESSIONARI_COORDINATE_PER_GIRO,
     breaker: InterruttoreBlocchi | None = None,
-    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> RisultatoRete:
     """Legge la sitemap dei concessionari e aggiorna spoticar_dealers.
 
@@ -888,16 +892,22 @@ def aggiorna_rete(
 
     Dal 05/09/2026 il roster nasce dalla SOLA sitemap: un concessionario
     nuovo si inserisce con solo geo_code, url e le date, senza aprire la sua
-    pagina. Nome, citta' e CAP arrivano gratis dal dataLayer di qualunque
-    scheda di dettaglio di quel concessionario (vedi applica_dettaglio in
-    questo stesso modulo); le uniche informazioni davvero perse sono le
-    coordinate, recuperate qui sotto a rivolo (vedi `tetto_coordinate`) invece
-    che con una richiesta per ognuno dei 690 -- e' esattamente li' che il
-    round del 05/09/2026 e' caduto.
+    pagina. Tutta la sua anagrafica -- nome, citta', CAP e anche le
+    coordinate -- arriva gratis dai due blocchi JSON di qualunque scheda di
+    dettaglio di quel concessionario (vedi applica_dettaglio in questo stesso
+    modulo). NIENTE si perde rinunciando alle pagine dei concessionari.
 
-    L'interruttore (vedi `breaker`) copre solo il rivolo delle coordinate,
-    non la lettura della sitemap (una sola richiesta, non un ciclo) ne' la
-    creazione del roster (pura scrittura a database, nessuna rete).
+    Fino al 05/09/2026 questa funzione teneva anche un "rivolo" di venti
+    pagine di concessionario a giro per le coordinate, credute l'unica cosa
+    persa. Erano invece nello stesso blocco Drupal della scheda di dettaglio
+    da cui si legge gia' voRefbase (fixture del progetto,
+    tests/fixtures/spoticar/dettaglio.html): il rivolo e' stato tolto, e con
+    lui l'ULTIMA classe di richieste per-concessionario del giro. Questa
+    funzione fa ora esattamente UNA richiesta HTTP, la sitemap.
+
+    L'interruttore (vedi `breaker`) non e' ancora agganciato a nulla qui: la
+    sitemap e' una sola richiesta, non un ciclo. Il parametro resta perche'
+    l'oggetto e' condiviso con il resto del giro.
     """
     if breaker is None:
         breaker = InterruttoreBlocchi()
@@ -952,51 +962,5 @@ def aggiorna_rete(
                 riga.active = False
                 esito.disattivati += 1
         session.commit()
-
-    # Il rivolo delle coordinate: fino a `tetto_coordinate` concessionari
-    # ancora senza latitudine, i piu' vecchi (per prima comparsa) per primi,
-    # cosi' che in un mese l'intera rete si riempia senza mai una raffica
-    # (vedi il commento su CONCESSIONARI_COORDINATE_PER_GIRO).
-    da_geolocalizzare = session.execute(
-        select(SpoticarDealer.geo_code, SpoticarDealer.url)
-        .where(SpoticarDealer.active.is_(True), SpoticarDealer.latitude.is_(None))
-        .order_by(SpoticarDealer.first_seen_at.asc(), SpoticarDealer.geo_code.asc())
-        .limit(tetto_coordinate)
-    ).all()
-    for geo, url in da_geolocalizzare:
-        if not url:
-            continue
-        try:
-            c = estrai_concessionario(client.get(url).text, url)
-            breaker.registra_successo()
-        except BlockedError:
-            # Un blocco su un concessionario non deve costare gli altri, ma
-            # non conta come `falliti`: quel contatore governa se disattivare
-            # i concessionari spariti dalla sitemap qui sopra, e il rivolo
-            # delle coordinate non ha niente a che fare con quella domanda.
-            if breaker.registra_blocco():
-                esito.interrotto_da_blocchi = True
-                _segnala_apertura_interruttore(breaker, "sul rivolo delle coordinate")
-                break
-            sleep_fn(PAUSA_DOPO_BLOCCO_SECONDI)
-            continue
-        except (httpx.HTTPStatusError, httpx.TransportError):
-            continue
-        concessionario = session.get(SpoticarDealer, geo)
-        if concessionario is None:
-            continue
-        concessionario.latitude = c.latitude
-        concessionario.longitude = c.longitude
-        # Gia' che si e' aperta la pagina, si riempiono anche nome/citta'/CAP
-        # se ancora mancanti -- stessa regola "solo se privo" usata in
-        # applica_dettaglio, per non sovrascrivere un dato gia' buono.
-        if concessionario.name is None and c.name:
-            concessionario.name = c.name
-        if concessionario.city is None and c.city:
-            concessionario.city = c.city
-        if concessionario.zip_code is None and c.zip_code:
-            concessionario.zip_code = c.zip_code
-        esito.coordinate_aggiornate += 1
-    session.commit()
 
     return esito

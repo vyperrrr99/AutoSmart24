@@ -56,3 +56,28 @@ def test_una_pagina_senza_datalayer_non_esplode():
     assert d.dealer_geo_code is None
     assert d.plate is None
     assert d.equipment == []
+
+
+def test_legge_le_coordinate_del_concessionario_dal_blocco_drupal():
+    # Erano nel fixture di questo progetto da sempre, nello stesso blocco
+    # drupal-settings-json da cui estrai_dettaglio legge gia' voRefbase.
+    # Fino al 05/09/2026 il giro apriva una pagina di concessionario apposta
+    # per prenderle, credendole l'unica cosa persa rinunciando a quelle
+    # pagine: non era vero, e questo test lo blocca.
+    d = _dettaglio()
+    assert d.dealer_latitude is not None
+    assert d.dealer_longitude is not None
+    # Sesto San Giovanni (MI). Gli intervalli sono quelli dell'Italia: sono
+    # loro a rendere il test capace di fallire se qualcuno scambia gli assi.
+    # field_pdv_coord_x = 9.22 e' la LONGITUDINE, _y = 45.53 la LATITUDINE --
+    # l'ordine opposto a quello che si scrive di solito. Invertirli metterebbe
+    # questo concessionario a 9 gradi di latitudine e 45 di longitudine, cioe'
+    # in Somalia.
+    assert 45.0 < d.dealer_latitude < 46.0
+    assert 9.0 < d.dealer_longitude < 10.0
+
+
+def test_una_pagina_senza_blocco_drupal_non_inventa_coordinate():
+    d = estrai_dettaglio("<html><body>niente</body></html>")
+    assert d.dealer_latitude is None
+    assert d.dealer_longitude is None

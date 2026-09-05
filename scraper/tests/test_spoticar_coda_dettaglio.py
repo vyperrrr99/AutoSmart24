@@ -246,3 +246,90 @@ def test_un_geo_code_sconosciuto_da_solo_non_e_una_prova(db_session):
     assert arricchito is False
     assert db_session.get(SpoticarListing, "1202504156").detail_scraped is False
     assert annunci_da_arricchire(db_session) == ["1202504156"]
+
+
+def test_il_dettaglio_riempie_anche_le_coordinate_del_concessionario(db_session):
+    # Il "rivolo" di venti pagine di concessionario a giro esisteva solo per
+    # queste due colonne. Le coordinate stanno nella scheda di dettaglio (nel
+    # blocco Drupal da cui si legge gia' voRefbase), quindi arrivano dallo
+    # stesso percorso di nome, citta' e CAP e quelle richieste non servono.
+    db_session.add(
+        SpoticarDealer(
+            geo_code="0000114856", url="/concessionari/x-0000114856",
+            first_seen_at=ORA, last_seen_at=ORA, active=True,
+        )
+    )
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session, "1202504156",
+        SchedaDettaglio(
+            plate="AB123CD", dealer_geo_code="0000114856",
+            dealer_latitude=45.5319031, dealer_longitude=9.220013,
+        ),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    concessionario = db_session.get(SpoticarDealer, "0000114856")
+    assert concessionario.latitude == 45.5319031
+    assert concessionario.longitude == 9.220013
+
+
+def test_una_coordinata_assente_non_azzera_ne_conta_come_geolocalizzazione(db_session):
+    # Il difetto vero del rivolo che questo percorso sostituisce: assegnava
+    # `latitude` incondizionatamente e contava il concessionario come
+    # geolocalizzato anche quando il valore era None. Un concessionario la cui
+    # pagina non si leggeva restava senza coordinate, quindi tornava in testa
+    # alla coda al giro dopo, all'infinito, mentre il giro riferiva di averlo
+    # sistemato. Qui non si scrive nulla se manca anche una sola delle due:
+    # mezza coppia e' un punto sbagliato sulla mappa, non un dato parziale.
+    db_session.add(
+        SpoticarDealer(
+            geo_code="0000114856", url="/concessionari/x-0000114856",
+            first_seen_at=ORA, last_seen_at=ORA, active=True,
+        )
+    )
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session, "1202504156",
+        SchedaDettaglio(
+            plate="AB123CD", dealer_geo_code="0000114856",
+            dealer_latitude=45.53, dealer_longitude=None,
+        ),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    concessionario = db_session.get(SpoticarDealer, "0000114856")
+    assert concessionario.latitude is None
+    assert concessionario.longitude is None
+
+
+def test_il_dettaglio_non_sovrascrive_coordinate_gia_note(db_session):
+    db_session.add(
+        SpoticarDealer(
+            geo_code="0000114856", url="/concessionari/x-0000114856",
+            first_seen_at=ORA, last_seen_at=ORA, active=True,
+            latitude=45.0, longitude=9.0,
+        )
+    )
+    _annuncio(db_session, "1202504156")
+    db_session.commit()
+
+    applica_dettaglio(
+        db_session, "1202504156",
+        SchedaDettaglio(
+            plate="AB123CD", dealer_geo_code="0000114856",
+            dealer_latitude=1.0, dealer_longitude=2.0,
+        ),
+        ora=ORA,
+    )
+    db_session.commit()
+
+    concessionario = db_session.get(SpoticarDealer, "0000114856")
+    assert concessionario.latitude == 45.0
+    assert concessionario.longitude == 9.0
