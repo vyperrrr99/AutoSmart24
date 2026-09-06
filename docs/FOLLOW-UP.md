@@ -197,6 +197,31 @@ delle fasi nel giro va rivisto di conseguenza, perche' oggi la coda di
 dettaglio gira PRIMA dell'accoppiamento e non saprebbe ancora quali auto sono
 gia' coperte.
 
+### Non fermare i container Spoticar filtrando per immagine
+
+Il 06/09/2026 lo scraper AutoScout24 e' rimasto fermo **21 ore** per questo
+comando, usato per interrompere un giro Spoticar:
+
+    docker ps -q --filter ancestor=autosmart24-app --filter status=running | xargs docker stop
+
+`ancestor=autosmart24-app` seleziona **qualunque** container costruito da
+quell'immagine, e il servizio `app` -- lo scheduler di produzione -- ne fa
+parte. E' uscito con codice 137, e poiche' `restart: unless-stopped` considera
+intenzionale uno stop manuale non e' piu' ripartito: nemmeno al riavvio della
+macchina. Il giro notturno si e' fermato su Citroen, lasciato `running` in
+`scrape_runs`, che a sua volta avrebbe bloccato per sempre
+`riavvia-a-coda-libera.sh` (aspetta che i `running` siano zero).
+
+I giri Spoticar girano in container effimeri creati da `docker compose run`,
+che hanno lo stesso `ancestor` del servizio. Per fermarne uno si usa il nome
+del contenitore o il comando, mai l'immagine:
+
+    docker ps --filter ancestor=autosmart24-app --format '{{.ID}} {{.Command}}' \
+      | grep spoticar-giro | cut -d' ' -f1 | xargs -r docker stop
+
+E prima di fermare qualcosa vale la pena guardare che cosa si sta per
+fermare, invece di fidarsi del filtro.
+
 ---
 
 ## Chiusi
