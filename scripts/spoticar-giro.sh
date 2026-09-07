@@ -35,6 +35,11 @@
 # Ordine obbligato: ricostruire l'immagine, applicare la migrazione, poi il
 # primo giro.
 set -uo pipefail
+# I due tetti si passano con il VALORE, non con il solo nome. `-e NOME` conta
+# che docker erediti la variabile dall'ambiente, ma qui docker gira sotto
+# `sudo`, che l'ambiente lo cancella: il 06/09/2026 il giro ha usato i default
+# (115 concessionari invece di 690) e ha arricchito 297 auto nonostante
+# SPOTICAR_TETTO_DETTAGLIO=0, perche' quello zero non e' mai arrivato.
 cd /home/vperrone/AutoSmart24 || exit 1
 
 # Un giro alla volta, mai due.
@@ -70,7 +75,8 @@ REGISTRO=stato/spoticar-giri.jsonl
 # butta via la serie storica su cui quella distinzione si legge, e lascia senza
 # risposta la domanda "da quando succede?".
 if ! OUT=$(sudo -n docker compose run --rm --no-deps \
-      -e SPOTICAR_TETTO_CONCESSIONARI -e SPOTICAR_TETTO_DETTAGLIO \
+      -e SPOTICAR_TETTO_CONCESSIONARI="${SPOTICAR_TETTO_CONCESSIONARI:-}" \
+      -e SPOTICAR_TETTO_DETTAGLIO="${SPOTICAR_TETTO_DETTAGLIO:-}" \
       -v "$PWD/scripts:/scripts" \
       app python /scripts/spoticar-giro.py 2>&1); then
   echo "$(date '+%d/%m %H:%M') GIRO SPOTICAR FALLITO"
