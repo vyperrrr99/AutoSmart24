@@ -211,6 +211,25 @@ def separa_marca_modello(titolo: str, marche: Iterable[str]) -> tuple[str, str]:
                 migliore = marca
     if migliore is not None:
         return normalizzato[: len(migliore)], normalizzato[len(migliore) :].strip()
+
+    # Marca attaccata a un modello numerico: "DS7" invece di "DS 7".
+    #
+    # Misurato l'11/09/2026: 13 auto dell'archivio avevano marca "DS7" e
+    # modello vuoto, ed erano DS 7 Crossback -- lo dice l'URL della scheda
+    # (/trova-veicoli-usati/ds-7-crossback-...) e lo dice la versione, che
+    # comincia con "7". Il sito scrive il titolo senza lo spazio, quindi ne'
+    # il prefisso (che lo pretende) ne' l'uguaglianza (DS7 non e' in elenco)
+    # riuscivano a separarli. Il risultato era una marca inesistente, esclusa
+    # per costruzione da ogni confronto con AutoScout24.
+    #
+    # Si divide solo se subito dopo la marca c'e' una CIFRA: e' cio' che
+    # distingue "DS7" da un titolo che comincia per caso con le lettere di
+    # una marca. Vale anche per "MG3", "DR5", "Jaecoo7".
+    for marca in sorted(marche, key=len, reverse=True):
+        m = marca.lower()
+        if minuscolo.startswith(m) and len(normalizzato) > len(marca) and normalizzato[len(marca)].isdigit():
+            return normalizzato[: len(marca)], normalizzato[len(marca) :].strip()
+
     for marca in marche:
         if minuscolo == marca.lower():
             return normalizzato, ""

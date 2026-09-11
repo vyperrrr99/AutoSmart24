@@ -155,3 +155,23 @@ def test_separa_marca_modello_sulle_faccette_reali():
     # Sul sito la marca e' scritta "LYNC CO" (refuso loro), quindi nessun
     # prefisso combacia: il titolo resta intero e non si indovina uno split.
     assert separa_marca_modello("Lynk Co 01", marche) == ("Lynk Co 01", "")
+
+
+def test_separa_marca_modello_con_la_cifra_attaccata():
+    # Misurato l'11/09/2026: 13 auto avevano marca "DS7" e modello vuoto.
+    # Erano DS 7 Crossback -- lo dicono l'URL della scheda
+    # (/trova-veicoli-usati/ds-7-crossback-...) e la versione, che comincia
+    # con "7". Il sito scrive il titolo senza spazio, quindi il prefisso non
+    # scattava e ne usciva una marca inesistente, esclusa da ogni confronto.
+    marche = ["DS", "MG", "RENAULT", "ALFA ROMEO"]
+    assert separa_marca_modello("DS7", marche) == ("DS", "7")
+    assert separa_marca_modello("MG3", marche) == ("MG", "3")
+
+    # Lo spazio, quando c'e', continua a vincere: la regola nuova e' una
+    # ricaduta, non una scorciatoia che scavalca il prefisso.
+    assert separa_marca_modello("DS 3 Crossback", marche) == ("DS", "3 Crossback")
+
+    # E si divide SOLO davanti a una cifra. Senza questo vincolo qualunque
+    # titolo che comincia con le lettere di una marca verrebbe spezzato:
+    # "DSomething" non e' una DS.
+    assert separa_marca_modello("DSomething Strano", marche) == ("DSomething Strano", "")
