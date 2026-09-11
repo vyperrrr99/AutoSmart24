@@ -20,3 +20,10 @@
 # 22/08: riattivata. Ora lo script si rifiuta di allargare se il sito ci ha
 # bloccati nelle ultime 24h, e ogni giro e' limitato a 2.000 pagine di dettaglio.
 25 * * * * /usr/bin/flock -n /tmp/sentinella.lock /bin/bash -c 'cd /home/vperrone/AutoSmart-BI && BI_TARGET=locale PYTHONPATH=src .venv/bin/python scripts/sentinella.py' >> /home/vperrone/AutoSmart-BI/sentinella.log 2>&1
+# Rete Spoticar: sei riprese al giorno, ~115 concessionari l'una, cosi' i 690
+# si coprono in un giorno senza concentrare le richieste in una raffica.
+# Minuto 40 perche' 5 e 25 sono gia' occupati ogni ora da altri lavori.
+# SPOTICAR_TETTO_DETTAGLIO=0: l'arricchimento resta sospeso per decisione del
+# 06/09 (per le auto accoppiate il dato e' gia' su AutoScout24). Il lucchetto
+# e' dentro lo script, ma si mette anche qui per coerenza con le altre righe.
+40 1,5,9,13,17,21 * * * SPOTICAR_TETTO_DETTAGLIO=0 /usr/bin/flock -n /tmp/spoticar-giro.lock /bin/bash /home/vperrone/AutoSmart24/scripts/spoticar-giro.sh >> /home/vperrone/AutoSmart24/spoticar.log 2>&1
