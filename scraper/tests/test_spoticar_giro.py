@@ -7,7 +7,7 @@ from autosmart24.db.models import SpoticarDealer, SpoticarListing
 from autosmart24.spoticar.client import BASE_URL, make_spoticar_client
 from autosmart24.spoticar import run_manager
 from autosmart24.spoticar.run_manager import (
-    DETTAGLIO_PER_GIRO, MARCHE_MINIME, PAUSA_DOPO_BLOCCO_SECONDI,
+    DETTAGLIO_PER_GIRO, tetto_da_ambiente, MARCHE_MINIME, PAUSA_DOPO_BLOCCO_SECONDI,
     PERCORSO_RICERCA, TETTO_CONCESSIONARI_PER_GIRO, InterruttoreBlocchi,
     esegui_giro,
 )
@@ -912,3 +912,23 @@ def test_il_tetto_di_dettaglio_di_default_e_300():
     # non stanno in ventiquattro ore -- si accavallerebbero, raddoppiando la
     # frequenza di richieste da un solo IP.
     assert DETTAGLIO_PER_GIRO == 300
+
+
+def test_un_tetto_vuoto_nellambiente_vale_come_assente(monkeypatch):
+    # Il 13/09/2026 quattro giri di fila sono falliti con
+    # ValueError: invalid literal for int() with base 10: ''
+    # e i dati Spoticar sono rimasti fermi sei giorni. La riga di cron
+    # valorizzava un solo tetto, e `-e NOME=` imposta l'altro a stringa vuota
+    # invece di lasciarlo non impostato.
+    monkeypatch.setenv("PROVA_TETTO", "")
+    assert tetto_da_ambiente("PROVA_TETTO", 115) == 115
+
+    # Lo zero deve passare: e' il modo in cui si spegne l'arricchimento.
+    monkeypatch.setenv("PROVA_TETTO", "0")
+    assert tetto_da_ambiente("PROVA_TETTO", 300) == 0
+
+    monkeypatch.setenv("PROVA_TETTO", "690")
+    assert tetto_da_ambiente("PROVA_TETTO", 115) == 690
+
+    monkeypatch.delenv("PROVA_TETTO")
+    assert tetto_da_ambiente("PROVA_TETTO", 115) == 115

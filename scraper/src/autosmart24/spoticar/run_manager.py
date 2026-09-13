@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable
@@ -683,6 +684,26 @@ class RisultatoGiro:
     # minuti a macinare 685 fallimenti senza che nulla lo segnalasse finche'
     # non finiva da solo -- ha reso necessario rendere visibile.
     interrotto_da_blocchi: bool = False
+
+
+def tetto_da_ambiente(nome: str, default: int) -> int:
+    """Legge un tetto dall'ambiente trattando la stringa vuota come assente.
+
+    Esiste perche' `-e NOME=` non lascia la variabile non impostata: la
+    imposta VUOTA. Il 13/09/2026 la riga di cron valorizzava solo
+    SPOTICAR_TETTO_DETTAGLIO, l'altra arrivava come stringa vuota, e
+    `int(os.environ.get(nome, default))` sollevava ValueError -- quattro giri
+    falliti di fila e sei giorni di dati Spoticar fermi senza che nulla lo
+    dicesse.
+
+    E' la terza volta che questo progetto incontra la stessa trappola: la
+    prima fu SCRAPE_PROXY in http_client.py, dove una stringa vuota passata a
+    httpx non e' "nessun proxy" ma un proxy senza indirizzo. Averla in una
+    funzione con un test significa non incontrarla una quarta volta.
+
+    Lo zero passa: "0" e' una stringa non vuota.
+    """
+    return int(os.environ.get(nome) or default)
 
 
 def esegui_giro(

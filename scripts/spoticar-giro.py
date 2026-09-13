@@ -33,7 +33,7 @@ from autosmart24.spoticar.accoppiamento import (  # noqa: E402
 from autosmart24.spoticar.client import ClientConRicambio, crea_client_factory  # noqa: E402
 from autosmart24.spoticar.run_manager import (  # noqa: E402
     DETTAGLIO_PER_GIRO, TETTO_CONCESSIONARI_PER_GIRO,
-    InterruttoreBlocchi, RisultatoGiro, aggiorna_rete, esegui_giro,
+    InterruttoreBlocchi, RisultatoGiro, aggiorna_rete, esegui_giro, tetto_da_ambiente,
 )
 
 ora = dt.datetime.utcnow()
@@ -83,8 +83,17 @@ risultato_rete = aggiorna_rete(sessione, client, ora=ora, breaker=interruttore)
 # un'esecuzione una tantum sarebbe il modo sbagliato di farlo.
 #
 #   SPOTICAR_TETTO_CONCESSIONARI=690 SPOTICAR_TETTO_DETTAGLIO=20000 ./scripts/spoticar-giro.sh
-TETTO_CONCESSIONARI = int(os.environ.get("SPOTICAR_TETTO_CONCESSIONARI", TETTO_CONCESSIONARI_PER_GIRO))
-TETTO_DETTAGLIO = int(os.environ.get("SPOTICAR_TETTO_DETTAGLIO", DETTAGLIO_PER_GIRO))
+# `or` e non il secondo argomento di .get(): `-e NOME=` non lascia la
+# variabile non impostata, la imposta VUOTA. La riga di cron valorizza solo
+# SPOTICAR_TETTO_DETTAGLIO, quindi l'altra arriva come stringa vuota, .get la
+# trova, e int("") solleva ValueError -- che il 13/09/2026 ha fatto fallire
+# quattro giri di fila lasciando i dati Spoticar fermi per sei giorni.
+#
+# E' la stessa trappola gia' documentata per SCRAPE_PROXY in http_client.py:
+# una stringa vuota non e' "nessun valore", e trattarla come tale va scritto.
+# Lo zero passa lo stesso: "0" e' una stringa non vuota, quindi vera.
+TETTO_CONCESSIONARI = tetto_da_ambiente("SPOTICAR_TETTO_CONCESSIONARI", TETTO_CONCESSIONARI_PER_GIRO)
+TETTO_DETTAGLIO = tetto_da_ambiente("SPOTICAR_TETTO_DETTAGLIO", DETTAGLIO_PER_GIRO)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("spoticar-giro")
