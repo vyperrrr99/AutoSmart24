@@ -317,8 +317,8 @@ class SpoticarMatch(Base):
     __tablename__ = "spoticar_matches"
     # Una coppia (annuncio Spoticar, annuncio AutoScout24) puo' comparire una
     # volta sola. Non basta a garantire l'invariante vero -- "al massimo un
-    # accoppiamento attivo per ogni ref e per ogni listing_id", che vive nel
-    # codice di accoppiamento.py perche' dipende da broken_at -- ma chiude per
+    # accoppiamento in corso per ogni ref e per ogni listing_id", che vive nel
+    # codice di accoppiamento.py perche' dipende da broken_at e superseded_at -- ma chiude per
     # sempre la classe di difetti in cui la stessa coppia viene scritta due
     # volte: se un domani ricapita, il commit esplode invece di raddoppiare in
     # silenzio ogni differenza di prezzo che riguarda quell'auto.
@@ -337,7 +337,11 @@ class SpoticarMatch(Base):
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
     first_matched_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
     last_confirmed_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
+    # Smentita: l'evidenza dice che non erano la stessa auto. Da escludere.
     broken_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    # Conclusa: erano la stessa auto, poi uno dei due annunci e' finito e un
+    # altro ne ha preso il posto. E' un dato, non un errore -- vedi 0015.
+    superseded_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class SpoticarDealerMap(Base):

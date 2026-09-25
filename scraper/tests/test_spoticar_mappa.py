@@ -357,3 +357,62 @@ def test_un_accoppiamento_rotto_non_conta_e_non_blocca(db_session):
     assert righe[0].broken_at is None
     assert righe[0].last_confirmed_at == ORA
     assert righe[0].first_matched_at == ORA - dt.timedelta(days=5)
+
+
+def test_la_passata_stretta_ignora_le_copie_autoscout(db_session):
+    # Senza il filtro su duplicate_of l'originale e la sua copia sono due
+    # candidati compatibili, e la coppia resta sospesa per un'ambiguita' che
+    # non esiste: e' la stessa auto pubblicata due volte dallo stesso venditore.
+    _prepara(db_session)
+    for n in range(3):
+        _coppia(db_session, n, km_as24=1000 + n, km_sp=1000 + n)
+    _coppia(db_session, 9, km_as24=20000, km_sp=20300, accoppia=False)
+    db_session.add(
+        Listing(
+            id="as9-copia", brand="Jeep", model="Avenger", dealer_id=13456158,
+            first_registration=dt.date(2024, 10, 1), mileage_km=20000, price=18490,
+            url="https://autoscout24.it/as9-copia", duplicate_of="as9",
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+            status="active", detail_scraped=True,
+        )
+    )
+    db_session.commit()
+    deduci_mappa_concessionari(db_session, soglia=3, ora=ORA)
+    db_session.commit()
+
+    assert passata_stretta(db_session, tolleranza_km=500, ora=ORA) == 1
+    m = db_session.query(SpoticarMatch).filter_by(method="stretta").one()
+    assert m.listing_id == "as9"
+
+
+def test_una_coppia_conclusa_non_blocca_la_passata_stretta(db_session):
+    # sp9 era accoppiata a un annuncio ormai venduto: la coppia e' conclusa,
+    # quindi sp9 torna libera di accoppiarsi alla ripubblicazione.
+    _prepara(db_session)
+    for n in range(3):
+        _coppia(db_session, n, km_as24=1000 + n, km_sp=1000 + n)
+    _coppia(db_session, 9, km_as24=20000, km_sp=20300, accoppia=False)
+    db_session.add(
+        Listing(
+            id="as9-venduta", brand="Jeep", model="Avenger", dealer_id=13456158,
+            first_registration=dt.date(2024, 10, 1), mileage_km=20100, price=18490,
+            url="https://autoscout24.it/as9-venduta",
+            first_seen_at=ORA, last_seen_at=ORA, last_checked_at=ORA,
+            status="sold", detail_scraped=True,
+        )
+    )
+    db_session.add(
+        SpoticarMatch(
+            spoticar_ref="sp9", listing_id="as9-venduta", method="larga",
+            confidence=0.9, first_matched_at=ORA - dt.timedelta(days=9),
+            last_confirmed_at=ORA - dt.timedelta(days=2),
+            superseded_at=ORA - dt.timedelta(days=1),
+        )
+    )
+    db_session.commit()
+    deduci_mappa_concessionari(db_session, soglia=3, ora=ORA)
+    db_session.commit()
+
+    assert passata_stretta(db_session, tolleranza_km=500, ora=ORA) == 1
+    nuova = db_session.query(SpoticarMatch).filter_by(listing_id="as9").one()
+    assert nuova.spoticar_ref == "sp9"

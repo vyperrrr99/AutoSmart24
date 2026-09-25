@@ -230,11 +230,123 @@ def test_rompi_contraddizioni_lascia_stare_la_coppia_che_sta_confermando(db_sess
     )
     per_ref, per_listing = _indicizza_attivi([stessa, altro_lato_sp, altro_lato_as])
 
+    # I due vecchi partner sono ancora in vendita: le coppie sono smentite.
     rotti = _rompi_contraddizioni(
-        per_ref, per_listing, spoticar_ref="111", listing_id="aaa", ora=ORA
+        per_ref, per_listing, spoticar_ref="111", listing_id="aaa", ora=ORA,
+        as_attivi={"zzz", "aaa"}, sp_attivi={"999", "111"},
     )
 
     assert rotti == 2
     assert stessa.broken_at is None
     assert altro_lato_sp.broken_at == ORA
     assert altro_lato_as.broken_at == ORA
+
+
+# --- Coppie concluse e coppie smentite (segnalazione BI del 05/09/2026) ------
+#
+# Un accoppiamento che cede il posto a uno nuovo non e' sempre sbagliato. Se il
+# vecchio partner non e' piu' attivo -- l'annuncio AutoScout24 si e' venduto e
+# il concessionario ha ripubblicato la stessa auto -- la vecchia coppia era vera
+# e si e' conclusa: e' proprio la riga che porta la data di vendita. Marcarla
+# `broken_at` la faceva sparire da ogni analisi insieme agli errori veri.
+
+
+def _match(session, ref, listing_id, giorni_fa=3):
+    prima = ORA - dt.timedelta(days=giorni_fa)
+    session.add(
+        SpoticarMatch(
+            spoticar_ref=ref, listing_id=listing_id, method="larga", confidence=0.9,
+            first_matched_at=prima, last_confirmed_at=prima,
+        )
+    )
+
+
+def test_la_larga_conclude_la_coppia_se_l_annuncio_autoscout_e_finito(db_session):
+    # "aaa" si e' venduto, "bbb" e' la stessa auto ripubblicata.
+    _as24(db_session, "aaa", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _as24(db_session, "bbb", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _spoticar(db_session, "111", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _match(db_session, "111", "aaa")
+    db_session.flush()
+    db_session.get(Listing, "aaa").status = "sold"
+    db_session.commit()
+
+    assert passata_larga(db_session, ora=ORA) == 1
+    db_session.commit()
+
+    vecchia = db_session.query(SpoticarMatch).filter_by(listing_id="aaa").one()
+    assert vecchia.superseded_at == ORA
+    assert vecchia.broken_at is None, "una coppia conclusa non e' una coppia smentita"
+    nuova = db_session.query(SpoticarMatch).filter_by(listing_id="bbb").one()
+    assert (nuova.broken_at, nuova.superseded_at) == (None, None)
+
+
+def test_la_larga_conclude_la_coppia_se_l_annuncio_spoticar_e_finito(db_session):
+    # Simmetrico: e' il lato Spoticar ad aver ripubblicato.
+    _as24(db_session, "aaa", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _spoticar(db_session, "111", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _spoticar(db_session, "222", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _match(db_session, "111", "aaa")
+    db_session.flush()
+    db_session.get(SpoticarListing, "111").status = "disappeared"
+    db_session.commit()
+
+    assert passata_larga(db_session, ora=ORA) == 1
+    db_session.commit()
+
+    vecchia = db_session.query(SpoticarMatch).filter_by(spoticar_ref="111").one()
+    assert vecchia.superseded_at == ORA
+    assert vecchia.broken_at is None
+
+
+def test_rompi_contraddizioni_distingue_concluse_da_smentite():
+    # Il guardiano preso da solo: stesso lato occupato, ma un vecchio partner
+    # e' ancora in vendita (smentita) e l'altro non lo e' piu' (conclusa).
+    ancora_vivo = SpoticarMatch(
+        spoticar_ref="111", listing_id="vivo", method="stretta", confidence=0.7,
+        first_matched_at=ORA, last_confirmed_at=ORA,
+    )
+    finito = SpoticarMatch(
+        spoticar_ref="999", listing_id="aaa", method="stretta", confidence=0.7,
+        first_matched_at=ORA, last_confirmed_at=ORA,
+    )
+    per_ref, per_listing = _indicizza_attivi([ancora_vivo, finito])
+
+    toccati = _rompi_contraddizioni(
+        per_ref, per_listing, spoticar_ref="111", listing_id="aaa", ora=ORA,
+        as_attivi={"vivo", "aaa"}, sp_attivi={"111"},
+    )
+
+    assert toccati == 2
+    assert (ancora_vivo.broken_at, ancora_vivo.superseded_at) == (ORA, None)
+    assert (finito.broken_at, finito.superseded_at) == (None, ORA)
+
+
+def test_una_coppia_conclusa_non_occupa_piu_i_suoi_lati():
+    conclusa = SpoticarMatch(
+        spoticar_ref="111", listing_id="aaa", method="larga", confidence=0.9,
+        first_matched_at=ORA, last_confirmed_at=ORA, superseded_at=ORA,
+    )
+    per_ref, per_listing = _indicizza_attivi([conclusa])
+    assert not per_ref.get("111") and not per_listing.get("aaa")
+
+
+# --- Le copie non partecipano (segnalazione BI del 05/09/2026) --------------
+#
+# Il 5% del parco AutoScout24 sono copie dello stesso annuncio (`duplicate_of`).
+# Senza il filtro l'originale e la sua copia hanno la stessa chiave, la regola
+# "uno e uno soltanto" sospende la coppia, e l'auto Spoticar risulta assente
+# dall'altro canale proprio dai venditori che ripubblicano di piu'.
+
+
+def test_la_larga_ignora_le_copie_autoscout(db_session):
+    _as24(db_session, "orig", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _as24(db_session, "copia", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    _spoticar(db_session, "111", "Citroen", "C3", dt.date(2025, 5, 1), 3000)
+    db_session.flush()
+    db_session.get(Listing, "copia").duplicate_of = "orig"
+    db_session.commit()
+
+    assert passata_larga(db_session, ora=ORA) == 1
+    m = db_session.query(SpoticarMatch).one()
+    assert m.listing_id == "orig"

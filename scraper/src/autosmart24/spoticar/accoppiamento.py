@@ -5,7 +5,7 @@ import logging
 import re
 import unicodedata
 from collections import defaultdict
-from typing import Iterable
+from typing import Container, Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -81,7 +81,7 @@ def _indicizza_attivi(
     per_ref: dict[str, list[SpoticarMatch]] = defaultdict(list)
     per_listing: dict[str, list[SpoticarMatch]] = defaultdict(list)
     for m in matches:
-        if m.broken_at is None:
+        if m.broken_at is None and m.superseded_at is None:
             per_ref[m.spoticar_ref].append(m)
             per_listing[m.listing_id].append(m)
     return per_ref, per_listing
@@ -94,24 +94,63 @@ def _registra_attivo(per_ref, per_listing, match: SpoticarMatch) -> None:
         per_listing[match.listing_id].append(match)
 
 
+class _StatoAttivo:
+    """Risponde a `id in stato` guardando lo status dell'annuncio.
+
+    Le contraddizioni sono poche per giro: interrogare solo quelle costa meno
+    che caricare in memoria gli id di tutti i 300.000 annunci attivi.
+    """
+
+    def __init__(self, session: Session, modello) -> None:
+        self._session = session
+        self._modello = modello
+
+    def __contains__(self, chiave: str) -> bool:
+        riga = self._session.get(self._modello, chiave)
+        return riga is not None and riga.status == "active"
+
+
 def _rompi_contraddizioni(
-    per_ref, per_listing, *, spoticar_ref: str, listing_id: str, ora: dt.datetime
+    per_ref, per_listing, *, spoticar_ref: str, listing_id: str, ora: dt.datetime,
+    as_attivi: Container[str], sp_attivi: Container[str],
 ) -> int:
-    """Marca `broken_at` su ogni accoppiamento attivo che contraddice questa coppia.
+    """Libera i lati di questa coppia da ogni accoppiamento in corso che li occupa.
 
     Contraddice chi tiene occupato uno dei due lati puntando a un partner
-    diverso. La coppia nuova vince perche' e' quella che l'evidenza appena
-    raccolta sostiene -- lo stesso ragionamento per cui una riga "stretta"
-    viene promossa a "larga" quando la chiave esatta torna: la prova piu'
-    forte sostituisce quella piu' debole, non le si affianca.
+    diverso, e la coppia nuova vince perche' e' quella che l'evidenza appena
+    raccolta sostiene. Ma come si chiude la vecchia dipende dal suo partner:
+
+    - se il partner e' ancora in vendita, le due coppie erano in competizione
+      nello stesso momento e la vecchia era sbagliata: `broken_at` (smentita);
+    - se il partner non e' piu' attivo, la vecchia coppia era vera ed e'
+      finita -- tipicamente un annuncio venduto e l'auto ripubblicata con un
+      id nuovo: `superseded_at` (conclusa). E' la riga che porta la data di
+      sparizione, e la BI la usa per distinguere vendite da ritiri.
+
+    Restituisce quante righe ha chiuso, nell'uno o nell'altro modo.
     """
-    rotti = 0
+    chiusi = 0
     # Una stessa riga puo' comparire in tutte e due le liste (stesso ref e
-    # stesso listing_id): il controllo su broken_at la salta la seconda volta.
+    # stesso listing_id): il controllo sulle due date la salta la seconda volta.
     for m in list(per_ref.get(spoticar_ref, ())) + list(per_listing.get(listing_id, ())):
-        if m.broken_at is not None:
+        if m.broken_at is not None or m.superseded_at is not None:
             continue
         if m.spoticar_ref == spoticar_ref and m.listing_id == listing_id:
+            continue
+        # Il lato che m condivide con la coppia nuova e' conteso; l'altro e' il
+        # vecchio partner, ed e' il suo stato a decidere.
+        if m.spoticar_ref == spoticar_ref:
+            partner_finito = m.listing_id not in as_attivi
+        else:
+            partner_finito = m.spoticar_ref not in sp_attivi
+        if partner_finito:
+            m.superseded_at = ora
+            logger.info(
+                "Spoticar: concluso l'accoppiamento %s<->%s (partner non piu' attivo),"
+                " sostituito da %s<->%s",
+                m.spoticar_ref, m.listing_id, spoticar_ref, listing_id,
+            )
+            chiusi += 1
             continue
         m.broken_at = ora
         # Un accoppiamento rotto e' un evento vero, non rumore: chi guarda i
@@ -121,8 +160,8 @@ def _rompi_contraddizioni(
             "Spoticar: rotto l'accoppiamento %s<->%s (metodo %s), sostituito da %s<->%s",
             m.spoticar_ref, m.listing_id, m.method, spoticar_ref, listing_id,
         )
-        rotti += 1
-    return rotti
+        chiusi += 1
+    return chiusi
 
 
 def passata_larga(session: Session, *, ora: dt.datetime) -> int:
@@ -137,7 +176,7 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
         select(
             Listing.id, Listing.brand, Listing.model,
             Listing.first_registration, Listing.mileage_km,
-        ).where(Listing.status == "active")
+        ).where(Listing.status == "active", Listing.duplicate_of.is_(None))
     ):
         k = _chiave(riga.brand, riga.model, riga.first_registration, riga.mileage_km)
         if k:
@@ -169,6 +208,8 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
     # questo, una passata larga che trova per sp1 la chiave esatta di as2
     # mentre sp1 era gia' accoppiato ad as1 lascia due righe attive per sp1.
     attivi_per_ref, attivi_per_listing = _indicizza_attivi(tutti)
+    as_attivi = _StatoAttivo(session, Listing)
+    sp_attivi = _StatoAttivo(session, SpoticarListing)
 
     nuovi = 0
     for k, ref_list in per_chiave_sp.items():
@@ -180,11 +221,13 @@ def passata_larga(session: Session, *, ora: dt.datetime) -> int:
         _rompi_contraddizioni(
             attivi_per_ref, attivi_per_listing,
             spoticar_ref=ref, listing_id=listing_id, ora=ora,
+            as_attivi=as_attivi, sp_attivi=sp_attivi,
         )
         esistente = esistenti.get((ref, listing_id))
         if esistente is not None:
             esistente.last_confirmed_at = ora
             esistente.broken_at = None
+            esistente.superseded_at = None
             if esistente.method == "stretta":
                 # Una chiave esatta e' un'evidenza piu' forte di una
                 # tolleranza sul km: la coppia sale di metodo invece di
@@ -316,9 +359,12 @@ def passata_stretta(
     # di aggiungerne una gemella.
     tutti = list(session.execute(select(SpoticarMatch)).scalars())
     esistenti = {(m.spoticar_ref, m.listing_id): m for m in tutti}
-    gia_accoppiati_sp = {m.spoticar_ref for m in tutti if m.broken_at is None}
-    gia_accoppiati_as = {m.listing_id for m in tutti if m.broken_at is None}
+    in_corso = [m for m in tutti if m.broken_at is None and m.superseded_at is None]
+    gia_accoppiati_sp = {m.spoticar_ref for m in in_corso}
+    gia_accoppiati_as = {m.listing_id for m in in_corso}
     attivi_per_ref, attivi_per_listing = _indicizza_attivi(tutti)
+    as_attivi = _StatoAttivo(session, Listing)
+    sp_attivi = _StatoAttivo(session, SpoticarListing)
 
     coppie = session.execute(
         select(SpoticarDealerMap.geo_code, SpoticarDealerMap.dealer_id)
@@ -362,7 +408,10 @@ def passata_stretta(
     candidati_as = [
         r for r in session.execute(
             select(Listing)
-            .where(Listing.dealer_id.in_(dealer_ids), Listing.status == "active")
+            .where(
+                Listing.dealer_id.in_(dealer_ids), Listing.status == "active",
+                Listing.duplicate_of.is_(None),
+            )
             .order_by(Listing.id)
         ).scalars()
         if r.id not in gia_accoppiati_as
@@ -423,6 +472,7 @@ def passata_stretta(
         _rompi_contraddizioni(
             attivi_per_ref, attivi_per_listing,
             spoticar_ref=sp.ref, listing_id=scelto.id, ora=ora,
+            as_attivi=as_attivi, sp_attivi=sp_attivi,
         )
         esistente = esistenti.get((sp.ref, scelto.id))
         if esistente is not None:
@@ -434,6 +484,7 @@ def passata_stretta(
             # nemmeno fra i candidati. `first_matched_at` non si tocca: e' la
             # prima volta che la coppia e' stata vista, non l'ultima.
             esistente.broken_at = None
+            esistente.superseded_at = None
             esistente.last_confirmed_at = ora
             esistente.method = "stretta"
             esistente.confidence = CONFIDENZA_STRETTA

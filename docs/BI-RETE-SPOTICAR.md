@@ -99,10 +99,28 @@ AutoScout24: il confronto fra i due andamenti è l'analisi, non il dato.
 | `method` | `larga` o `stretta`, vedi §4 |
 | `confidence` | 0.9 per `larga`, 0.7 per `stretta` |
 | `first_matched_at`, `last_confirmed_at` | |
-| `broken_at` | non nullo se l'accoppiamento è stato smentito |
+| `broken_at` | **smentita**: l'evidenza dice che non erano la stessa auto |
+| `superseded_at` | **conclusa**: erano la stessa auto, poi uno dei due annunci è finito e un altro ne ha preso il posto (tipicamente: venduto su AutoScout24 e ripubblicato con un id nuovo) |
 
-**Filtrate sempre `broken_at IS NULL`.** Una riga con `broken_at` valorizzato è
-un accoppiamento che si è rivelato sbagliato e che teniamo per storia.
+Tre stati, da due colonne:
+
+| stato | condizione | cosa farne |
+|---|---|---|
+| in corso | `broken_at IS NULL AND superseded_at IS NULL` | confronti di prezzo e copertura di oggi |
+| conclusa | `superseded_at IS NOT NULL` | **è un dato**: porta la data in cui l'annuncio è sparito. Serve a distinguere vendite da ritiri |
+| smentita | `broken_at IS NOT NULL` | escludere sempre |
+
+**Filtrate sempre `broken_at IS NULL`.** Per i confronti su ciò che è in vendita
+oggi aggiungete `superseded_at IS NULL`; per le sparizioni tenete le concluse.
+Al massimo una coppia *in corso* per ogni `spoticar_ref` e per ogni `listing_id`.
+Una stessa auto Spoticar può invece avere più coppie concluse, una per ogni
+annuncio AutoScout24 che le è stato accanto nel tempo.
+
+Le copie AutoScout24 (`duplicate_of IS NOT NULL`) non vengono mai accoppiate.
+
+Fino al 25/09/2026 la distinzione non esisteva: tutto finiva in `broken_at`.
+La migrazione `0015` ha riqualificato come concluse le 457 righe rotte, su 472,
+il cui partner era già sparito al momento della rottura.
 
 ### `spoticar_dealer_map` — chi è chi
 
@@ -129,7 +147,8 @@ FROM spoticar_dealer_map dm
 JOIN spoticar_dealers d       ON d.geo_code = dm.geo_code
 LEFT JOIN spoticar_listings s ON s.dealer_geo_code = dm.geo_code AND s.status = 'active'
 LEFT JOIN listings l          ON l.dealer_id = dm.dealer_id      AND l.status = 'active'
-LEFT JOIN spoticar_matches m  ON m.spoticar_ref = s.ref AND m.broken_at IS NULL
+LEFT JOIN spoticar_matches m  ON m.spoticar_ref = s.ref
+                              AND m.broken_at IS NULL AND m.superseded_at IS NULL
 GROUP BY d.name ORDER BY in_comune DESC;
 
 -- Dove i prezzi divergono
@@ -138,10 +157,11 @@ SELECT s.brand, s.model, s.price AS spoticar, l.price AS autoscout,
 FROM spoticar_matches m
 JOIN spoticar_listings s ON s.ref = m.spoticar_ref
 JOIN listings l          ON l.id  = m.listing_id
-WHERE m.broken_at IS NULL AND s.price IS DISTINCT FROM l.price
+WHERE m.broken_at IS NULL AND m.superseded_at IS NULL
+  AND s.price IS DISTINCT FROM l.price
 ORDER BY abs(l.price - s.price) DESC;
 
--- Chi ritira prima l'annuncio
+-- Chi ritira prima l'annuncio (le coppie concluse contano: sono il dato)
 SELECT s.brand, s.model, s.disappeared_at AS via_da_spoticar,
        l.sold_at AS via_da_autoscout, l.status
 FROM spoticar_matches m
