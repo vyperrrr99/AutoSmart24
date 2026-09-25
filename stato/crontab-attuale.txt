@@ -10,7 +10,7 @@
 # commentata quando la BI ha lasciato Supabase). Non e' un passo della
 # pubblicazione: e' la manutenzione del database locale, che ora e' l'unica
 # copia che la BI legge. Senza, un terzo delle 'vendite' resta inventato.
-0 9 * * * /usr/bin/flock -n /tmp/riclassifica.lock /bin/bash /home/vperrone/AutoSmart24/scripts/riclassifica-notturna.sh >> /home/vperrone/AutoSmart24/riclassifica.log 2>&1
+*/5 * * * * /usr/bin/flock -n /tmp/riclassifica.lock /bin/bash /home/vperrone/AutoSmart24/scripts/riclassifica-notturna.sh >> /home/vperrone/AutoSmart24/riclassifica.log 2>&1
 # 09/08/2026: recupero una tantum di dotazioni e vernice sulle ~250.000 auto
 # lette prima che le colonne esistessero. Un blocco all'ora nella finestra in
 # cui lo scraper e' fermo; lo script rifiuta di partire se una scansione e'
@@ -27,3 +27,6 @@
 # 06/09 (per le auto accoppiate il dato e' gia' su AutoScout24). Il lucchetto
 # e' dentro lo script, ma si mette anche qui per coerenza con le altre righe.
 40 1,5,9,13,17,21 * * * SPOTICAR_TETTO_DETTAGLIO=0 /usr/bin/flock -n /tmp/spoticar-giro.lock /bin/bash /home/vperrone/AutoSmart24/scripts/spoticar-giro.sh >> /home/vperrone/AutoSmart24/spoticar.log 2>&1
+0 4 * * * /home/vperrone/yocabe-kb/scripts/recupero.sh
+30 21 * * * /home/vperrone/yocabe-kb/scripts/sync.sh
+0 8 * * * /home/vperrone/yocabe-kb/scripts/healthcheck.sh

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Ripulisce le vendite del giro appena concluso. Da eseguire ogni mattina.
+# Ripulisce le vendite del giro appena concluso. Da cron ogni 5 minuti: parte da
+# solo quando il giro e' finito (vedi sotto).
 #
 # Perché esiste come script separato. Fino al 06/08/2026 la riclassificazione
 # viveva dentro sync-supabase.sh, che la eseguiva prima di pubblicare. Quel
@@ -48,56 +49,78 @@ scrivi_esito() {
   mv -f "$tmp" "$ESITO"
 }
 
-# Aspetta che OGNI marca abbia completato un giro dopo le 22:00 di ieri sera --
-# non che la scansione sia "ferma".
+# Parte appena il giro e' finito, non a un'ora fissa. Gira da cron ogni 5
+# minuti; il flock tiene fuori le esecuzioni sovrapposte, e questa parte decide
+# se c'e' qualcosa da fare.
 #
-# Corretto il 01/09/2026 su segnalazione della BI: "current: null" era la
-# condizione giusta quando un giro durava due ore, ma da quando la finestra e'
-# a 15 anni un giro dura 10-25 ore, e i trigger notturni ripartono ogni sera
-# indipendentemente da quello precedente -- quindi la coda puo' restare quasi
-# sempre occupata, e "ferma" non arriva piu'. La guardia delle tre ore non era
-# rotta: la premessa su cui era tarata (giro breve, coda che si svuota) e'
-# diventata falsa. Misurato: sette giorni di storico della BI persi in due
-# settimane, cinque per il PC spento e due proprio per questa attesa.
+# La condizione, proposta dalla BI l'11/09/2026: OGNI marca attiva ha
+# completato un giro da quando si e' chiusa la riclassificazione precedente.
+# Non dipende da un'ora di riferimento ne' da quanto dura un giro. Fino al
+# 25/09 lo script partiva alle 09:00 e aspettava "ogni marca ha un giro dopo
+# le 22:00 di ieri": quando il giro finiva alle 07:30 restava fermo un'ora e
+# mezza, e quando sforava oltre le 22:00 del giorno dopo la soglia non aveva
+# piu' senso.
 #
-# La condizione nuova non dipende da quanto dura un giro ne' da quante volte
-# una marca viene ritentata: resta vera finche' ognuna ha almeno un successo
-# dopo la soglia, e vale anche se due giri si accavallano.
-WHEN="today 22:00"
-[ "$(date '+%H')" -lt 22 ] && WHEN="yesterday 22:00"
-SOGLIA_UTC=$(date -u -d "@$(date -d "$WHEN" +%s)" '+%Y-%m-%d %H:%M:%S')
+# Due riferimenti diversi, e non vanno confusi:
+# - l'ULTIMA CHIUSURA (qualunque esito, dal file letto dalla BI) decide quando
+#   ripartire: dopo un "giro_incompleto" si aspetta un giro intero nuovo;
+# - l'inizio dell'ULTIMA RICLASSIFICAZIONE RIUSCITA delimita la finestra delle
+#   vendite da riesaminare: tutto cio' che e' stato dichiarato da allora, anche
+#   se nel frattempo una notte e' saltata. Fino al 25/09 la finestra era "le
+#   ultime 26 corse", e con 38 marche le prime dodici di ogni giro ne restavano
+#   fuori (Fiat, Audi, BMW, Ford...): due settimane di loro vendite mai
+#   riesaminate.
+ULTIMA_OK=stato/riclassificazione-ultima-ok.txt
+
+in_utc() { date -u -d "$1" '+%Y-%m-%d %H:%M:%S'; }
+
+RIF_LOCALE=$(sed -n 's/.*"concluso_at":"\([^"]*\)".*/\1/p' "$ESITO" 2>/dev/null)
+if [ -n "$RIF_LOCALE" ]; then
+  RIF_UTC=$(in_utc "$RIF_LOCALE")
+else
+  # Nessun esito leggibile: si torna alla vecchia soglia, le 22:00 di ieri.
+  RIF_UTC=$(in_utc "yesterday 22:00")
+fi
 
 giro_completo() {
   local mancanti
   mancanti=$($PSQL -c "
     SELECT count(*) FROM tracked_brands t WHERE NOT t.paused AND NOT EXISTS (
       SELECT 1 FROM scrape_runs r WHERE r.brand = t.display_name
-        AND r.status IN ('success','blocked') AND r.started_at >= '$SOGLIA_UTC')
+        AND r.status IN ('success','blocked') AND r.started_at >= '$RIF_UTC')
   " 2>/dev/null | tr -d ' ')
   [ "$mancanti" = "0" ]
 }
 
-# Limite comunque presente: un giro davvero bloccato (il guard di
-# BrandRunGuard incastrato, visto il 31/08 su Fiat) non deve far aspettare
-# questo script per sempre. 16,7 ore di margine, molto oltre i giri piu'
-# lunghi misurati finora, prima di arrendersi.
-for i in $(seq 1 200); do   # x 300s = 16h40
-  giro_completo && break
-  [ "$i" = "200" ] && {
-    echo "$(date '+%H:%M:%S') non tutte le marche hanno completato un giro dopo le 22:00 di ieri — riclassificazione saltata"
-    scrivi_esito "giro_incompleto" "non tutte le marche hanno un run completo dopo la soglia dopo 16h40"
+if ! giro_completo; then
+  # Alle 21:55 il giro di oggi non e' finito, e alle 22:00 parte il prossimo:
+  # la riclassificazione di oggi non ci sara'. Si scrive, perche' i lavori
+  # della BI la aspettano fino a 17 ore e un esito diverso da "ok" li fa
+  # rinunciare subito. Il giorno e' quello di oggi, lo stesso per cui
+  # l'aspettano -- non quello di domani.
+  GIORNO_ESITO=$(sed -n 's/.*"giorno":"\([^"]*\)".*/\1/p' "$ESITO" 2>/dev/null)
+  if [ "$(date '+%H%M')" -ge 2155 ] && [ "$GIORNO_ESITO" != "$(date '+%Y-%m-%d')" ]; then
+    echo "$(date '+%d/%m %H:%M:%S') non tutte le marche hanno completato un giro dalla riclassificazione precedente — quella di oggi salta"
+    scrivi_esito "giro_incompleto" "non tutte le marche hanno completato un giro dalla riclassificazione precedente entro le 21:55"
     exit 1
-  }
-  sleep 300
-done
+  fi
+  exit 0   # niente da fare adesso: il prossimo controllo fra cinque minuti
+fi
 
-echo "=== riclassificazione avviata $(date '+%d/%m %H:%M:%S') ==="
+AVVIO_UTC=$(date -u '+%Y-%m-%dT%H:%M:%S')
+if [ -s "$ULTIMA_OK" ]; then
+  DA_UTC=$(cat "$ULTIMA_OK")
+else
+  DA_UTC=$(date -u -d "$RIF_LOCALE" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || date -u -d "yesterday 22:00" '+%Y-%m-%dT%H:%M:%S')
+fi
+
+echo "=== riclassificazione avviata $(date '+%d/%m %H:%M:%S') · vendite dichiarate dal $DA_UTC UTC ==="
 
 # L'output si cattura, non si incanala: `cmd | tail` restituisce lo stato di
 # uscita di tail, quindi un fallimento sembrerebbe un successo.
 if ! OUT=$(sudo -n docker compose run --rm --no-deps \
       -v "$PWD/scripts:/scripts" -v "$PWD/config:/app/config" \
-      app python /scripts/riclassifica.py 2>&1); then
+      app python /scripts/riclassifica.py --since "$DA_UTC" 2>&1); then
   echo "  RICLASSIFICAZIONE FALLITA — le vendite di stanotte restano non verificate"
   echo "$OUT" | tail -5 | sed 's/^/    /'
   scrivi_esito "fallita" "riclassifica.py ha restituito un errore"
@@ -107,6 +130,7 @@ echo "$OUT" | grep -vE 'Deprecation|warnings.warn' | tail -6 | sed 's/^/  /'
 # Dopo la conclusione, mai prima: un file scritto all'avvio direbbe "pronto"
 # mentre il lavoro e' a meta'.
 scrivi_esito "ok" ""
+echo "$AVVIO_UTC" > "$ULTIMA_OK.tmp" && mv -f "$ULTIMA_OK.tmp" "$ULTIMA_OK"
 
 # Sorveglianza di un mese sul difetto dei redirect chiuso il 25/08/2026: se
 # ricompare un altro blocco di "mai arricchiti" lo vediamo qui invece che

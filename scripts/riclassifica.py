@@ -15,12 +15,12 @@ import datetime as dt
 import os
 import sys
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 sys.path.insert(0, "/app/src")
 
-from autosmart24.db.models import ScrapeEvent, ScrapeRun  # noqa: E402
+from autosmart24.db.models import ScrapeEvent, ScrapeRun, TrackedBrand  # noqa: E402
 from autosmart24.networks import (  # noqa: E402
     SellerNetworks, collapse_duplicate_sales, deduplicate_networks,
 )
@@ -32,18 +32,28 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--hours", type=float, default=None,
                     help="window to re-examine; defaults to the last round's start")
+    ap.add_argument("--since", default=None,
+                    help="UTC start of the window (ISO, e.g. 2026-09-24T10:40:00);"
+                         " riclassifica-notturna.sh passes the previous reclassification")
     args = ap.parse_args()
 
     engine = create_engine(os.environ["DATABASE_URL"])
     with Session(engine) as session:
-        if args.hours is not None:
+        if args.since is not None:
+            since = dt.datetime.fromisoformat(args.since)
+        elif args.hours is not None:
             since = dt.datetime.utcnow() - dt.timedelta(hours=args.hours)
         else:
-            # The round's own start, so the window matches exactly what was
-            # judged rather than a wall-clock guess that drifts when a round
-            # runs long.
+            # The round's own start: one run per tracked brand. The count is
+            # read, not written down -- it was a literal 26 until 25/09/2026,
+            # and when the brands became 38 on 11/09 the first twelve of every
+            # round (Fiat, Audi, BMW, Ford...) fell outside the window and
+            # their sales were never re-examined for two weeks.
+            n = session.execute(
+                select(func.count()).select_from(TrackedBrand).where(TrackedBrand.paused.is_(False))
+            ).scalar_one()
             since = session.execute(
-                select(ScrapeRun.started_at).order_by(ScrapeRun.started_at.desc()).limit(26)
+                select(ScrapeRun.started_at).order_by(ScrapeRun.started_at.desc()).limit(max(n, 1))
             ).scalars().all()
             since = min(since) if since else dt.datetime.utcnow() - dt.timedelta(hours=12)
 
