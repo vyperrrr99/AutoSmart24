@@ -34,7 +34,7 @@ Se un documento contraddice questa tabella, ha torto il documento.
 | **`RISPOSTA-ALLA-BI-11-08.md`** | il file di esito `stato/riclassificazione.json`, e cosa è stato consegnato |
 | **`BI-DOTAZIONI-E-VERNICE.md`** | le 12 colonne nuove, i due trabocchetti di etichetta, `NULL` ≠ `false` |
 | **`BI-DOTAZIONI-PRIMI-NUMERI.md`** | frequenze su 51.000 auto e l'avvertimento sui prezzi |
-| **`BACKUP-GESTITO-DALLA-BI.md`** | scritto da voi, resta valido |
+| **`BACKUP-GESTITO-DALLA-BI.md`** | scritto da voi. Corretto il 05/10/2026: diceva che i dati dello scraper erano duplicati su Supabase ogni mattina, ma non è vero dal 06/08 |
 | **`RISPOSTA-DALLA-BI-07-08.md`** | scritto da voi, resta valido |
 
 ### Ancora utili, ma con parti false

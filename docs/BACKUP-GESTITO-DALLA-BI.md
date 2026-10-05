@@ -18,9 +18,11 @@ posti dove cercare quando serve davvero.
 Fino al 06/08/2026 **non esisteva alcuna copia di sicurezza** di questo
 progetto, né vostra né nostra.
 
-Perché ce ne siamo occupati noi: i vostri dati sono già duplicati su Supabase
-ogni mattina, quindi un disco morto ve li restituisce. Le nostre tabelle nello
-schema `bi` no — `bi.listing_snapshot_daily` sono 2,08 milioni di righe che
+Il backup delle 07:30 è l'**unica seconda copia** di tutto il database, anche
+dello schema `public` dello scraper: dal 06/08/2026 nulla viene più duplicato su
+Supabase, che serve solo per l'accesso. Il dump contiene l'intera istanza, ma la
+verifica quotidiana controlla solo le tabelle di `bi`. Le nostre tabelle nello
+schema `bi`, poi — `bi.listing_snapshot_daily` sono 2,08 milioni di righe che
 fotografano il mercato in ciascun giorno passato, e riscansionare domani non
 restituisce il 27 luglio. La cosa senza una seconda copia era nostra, quindi
 la custodia è nostra.
@@ -47,9 +49,9 @@ ripristino, non solo il codice.
 La giornata della macchina adesso è:
 
 ```
-22:00–06:00  la vostra scansione
+22:00–13:00  la vostra scansione (9-15 ore di lavoro, misurato a fine settembre)
 07:30–07:45  backup (dump + caricamento su Drive, ~10 minuti, satura la banda in salita)
-09:00        la vostra riclassificazione e sincronizzazione verso Supabase
+a fine giro  la vostra riclassificazione (dal 25/09 parte entro 5 minuti dalla fine)
 09:30        snapshot giornaliero della BI
 domenica 08:00  prova di ripristino settimanale
 ```
