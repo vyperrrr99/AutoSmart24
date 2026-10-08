@@ -176,7 +176,10 @@ def process_detail_backlog(
                 detail = result.data
                 if detail["price"] is not None and detail["price"] != row.price:
                     row.price = detail["price"]
-                    session.add(PriceHistory(listing_id=row.id, price=detail["price"], recorded_at=now))
+                    session.add(PriceHistory(
+                        listing_id=row.id, price=detail["price"], recorded_at=now,
+                        is_conditional_price=detail["is_conditional_price"],
+                    ))
 
                 row.power_kw = detail["power_kw"]
                 row.power_cv = detail["power_cv"]
@@ -211,7 +214,7 @@ def process_detail_backlog(
                 row.equipment = detail["equipment"]
                 for _opt in EQUIPMENT_COLUMNS:
                     setattr(row, _opt, detail[_opt])
-                row.is_conditional_price = detail["is_conditional_price"]
+                _aggiorna_prezzo_condizionato(row, detail["is_conditional_price"])
                 row.interaction_count = detail["interaction_count"]
                 row.favorites_count = detail["favorites_count"]
                 row.new_driver_suitable = detail["new_driver_suitable"]
@@ -250,6 +253,13 @@ def _iter_batches(iterable: Iterable[dict], batch_size: int) -> Iterator[list[di
         if not batch:
             return
         yield batch
+
+
+def _aggiorna_prezzo_condizionato(row: Listing, osservato: bool | None) -> None:
+    """Il flag letto in questo passaggio sostituisce quello noto, ma solo se
+    c'e': una pagina che non lo porta non dice che il prezzo e' libero."""
+    if osservato is not None:
+        row.is_conditional_price = osservato
 
 
 def run_brand_sweep(
@@ -377,9 +387,13 @@ def run_brand_sweep(
                         # primary key already exists, so this must be an UPDATE, not
                         # an INSERT. Not counted as a new listing.
                         row = session.get(Listing, listing_id)
+                        _aggiorna_prezzo_condizionato(row, snippet.get("is_conditional_price"))
                         if snippet["price"] is not None and snippet["price"] != row.price:
                             row.price = snippet["price"]
-                            session.add(PriceHistory(listing_id=listing_id, price=snippet["price"], recorded_at=now))
+                            session.add(PriceHistory(
+                                listing_id=listing_id, price=snippet["price"], recorded_at=now,
+                                is_conditional_price=snippet.get("is_conditional_price"),
+                            ))
                         # A listing coming back from "sold" silently unmakes a
                         # sale: the count drops and no trace explains why, so a
                         # figure the BI published last week stops being
@@ -438,6 +452,7 @@ def run_brand_sweep(
                             city=snippet["city"],
                             zip_code=snippet["zip_code"],
                             price=snippet["price"],
+                            is_conditional_price=snippet.get("is_conditional_price"),
                             url=snippet["url"],
                             first_seen_at=now,
                             last_seen_at=now,
@@ -446,17 +461,28 @@ def run_brand_sweep(
                             detail_scraped=False,
                         )
                     )
-                    session.add(PriceHistory(listing_id=listing_id, price=snippet["price"], recorded_at=now))
+                    session.add(PriceHistory(
+                        listing_id=listing_id, price=snippet["price"], recorded_at=now,
+                        is_conditional_price=snippet.get("is_conditional_price"),
+                    ))
 
                 for listing_id, new_price in diff.price_changed.items():
                     row = active_rows_by_id[listing_id]
+                    osservato = batch_snippets[listing_id].get("is_conditional_price")
                     row.price = new_price
+                    _aggiorna_prezzo_condizionato(row, osservato)
                     row.last_seen_at = now
                     row.last_checked_at = now
-                    session.add(PriceHistory(listing_id=listing_id, price=new_price, recorded_at=now))
+                    session.add(PriceHistory(
+                        listing_id=listing_id, price=new_price, recorded_at=now,
+                        is_conditional_price=osservato,
+                    ))
 
                 for listing_id in diff.unchanged_ids:
                     row = active_rows_by_id[listing_id]
+                    # Prezzo invariato, ma il flag puo' comparire o scomparire.
+                    _aggiorna_prezzo_condizionato(
+                        row, batch_snippets[listing_id].get("is_conditional_price"))
                     row.last_seen_at = now
                     row.last_checked_at = now
 

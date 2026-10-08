@@ -78,3 +78,29 @@ def test_map_snippet_listing_handles_unparseable_first_registration_gracefully()
     mapped = map_snippet_listing(raw)
 
     assert mapped["first_registration"] is None
+
+
+# --- «Prezzo con condizioni» ----------------------------------------------
+#
+# AutoScout24 marca con price.isConditionalPrice i prezzi che il concessionario
+# vincola a condizioni sue (finanziamento, permuta, rottamazione). La lista lo
+# porta a ogni passaggio: e' la fonte che tiene il flag aggiornato, il dettaglio
+# lo legge una volta sola.
+
+
+def _raw_con_prezzo(price: dict) -> dict:
+    return {"id": "x", "url": "/annunci/x", "price": price,
+            "vehicle": {}, "location": {}, "seller": {}, "tracking": {}}
+
+
+def test_il_flag_del_prezzo_condizionato_arriva_dalla_lista():
+    assert map_snippet_listing(_raw_con_prezzo(
+        {"priceRaw": 13900, "isConditionalPrice": True}))["is_conditional_price"] is True
+    assert map_snippet_listing(_raw_con_prezzo(
+        {"priceRaw": 13900, "isConditionalPrice": False}))["is_conditional_price"] is False
+
+
+def test_un_flag_assente_resta_non_noto_e_non_diventa_falso():
+    # Zero e assenza sono cose diverse: un campo che la pagina non porta non
+    # dice che il prezzo e' libero.
+    assert map_snippet_listing(_raw_con_prezzo({"priceRaw": 13900}))["is_conditional_price"] is None

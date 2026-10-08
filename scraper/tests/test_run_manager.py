@@ -1699,3 +1699,97 @@ def test_the_backlog_interleaves_models_instead_of_grouping_them(db_session):
         piu_lunga = piu_lunga + 1 if dopo == prima else 1
         massimo = max(massimo, piu_lunga)
     assert massimo <= 3, f"modelli raggruppati, sequenza da {massimo}: {letti}"
+
+
+# --- «Prezzo con condizioni» aggiornato a ogni passaggio --------------------
+#
+# Il flag si legge dalla lista ogni volta che si guarda il prezzo: se il prezzo
+# cambia, la riga nuova dello storico porta il flag del momento; se il prezzo
+# non cambia ma il flag compare o scompare, l'annuncio si aggiorna comunque. Un
+# flag assente nella pagina non cancella quello gia' noto.
+
+
+def _snippet_condizionato(listing_id: str, price: int, condizionato) -> dict:
+    s = _fake_snippet(listing_id, price)
+    s["is_conditional_price"] = condizionato
+    return s
+
+
+def _giro(db_session, *snippets):
+    def fake_crawl(client, brand_slug, make_id, **kwargs):
+        report = kwargs.get("report")
+        if report is not None:
+            report.finished = True
+        yield from snippets
+    return run_brand_sweep(db_session, _client, BRAND, crawl_fn=fake_crawl,
+                           fetch_detail_fn=_noop_fetch_detail)
+
+
+def test_un_annuncio_nuovo_nasce_col_flag_e_lo_porta_nello_storico(db_session):
+    _giro(db_session, _snippet_condizionato("nuovo-1", 13900, True))
+
+    assert db_session.get(Listing, "nuovo-1").is_conditional_price is True
+    storico = db_session.query(PriceHistory).filter_by(listing_id="nuovo-1").one()
+    assert storico.is_conditional_price is True
+
+
+def test_al_cambio_di_prezzo_il_flag_si_aggiorna_e_finisce_nello_storico(db_session):
+    riga = _existing_listing("cambia-1", 15000)
+    riga.is_conditional_price = False
+    db_session.add(riga)
+    db_session.commit()
+
+    # Lo stesso "ribasso" che in realta' e' il prezzo diventato condizionato.
+    _giro(db_session, _snippet_condizionato("cambia-1", 13500, True))
+
+    assert db_session.get(Listing, "cambia-1").is_conditional_price is True
+    nuova = db_session.query(PriceHistory).filter_by(listing_id="cambia-1", price=13500).one()
+    assert nuova.is_conditional_price is True
+
+
+def test_a_prezzo_invariato_il_flag_che_compare_o_scompare_si_aggiorna(db_session):
+    compare = _existing_listing("compare-1", 15000)
+    compare.is_conditional_price = False
+    scompare = _existing_listing("scompare-1", 15000)
+    scompare.is_conditional_price = True
+    db_session.add_all([compare, scompare])
+    db_session.commit()
+
+    _giro(db_session,
+          _snippet_condizionato("compare-1", 15000, True),
+          _snippet_condizionato("scompare-1", 15000, False))
+
+    assert db_session.get(Listing, "compare-1").is_conditional_price is True
+    assert db_session.get(Listing, "scompare-1").is_conditional_price is False
+    # Prezzo invariato: nessuna riga nuova nello storico.
+    assert db_session.query(PriceHistory).filter_by(listing_id="compare-1").count() == 0
+
+
+def test_un_flag_assente_nella_pagina_non_cancella_quello_noto(db_session):
+    invariato = _existing_listing("noto-1", 15000)
+    invariato.is_conditional_price = True
+    cambiato = _existing_listing("noto-2", 15000)
+    cambiato.is_conditional_price = True
+    db_session.add_all([invariato, cambiato])
+    db_session.commit()
+
+    _giro(db_session,
+          _snippet_condizionato("noto-1", 15000, None),
+          _snippet_condizionato("noto-2", 14000, None))
+
+    assert db_session.get(Listing, "noto-1").is_conditional_price is True
+    assert db_session.get(Listing, "noto-2").is_conditional_price is True
+
+
+def test_un_annuncio_tornato_da_venduto_riprende_il_flag_della_lista(db_session):
+    riga = _existing_listing("torna-1", 15000, status="sold",
+                             sold_at=dt.datetime.utcnow() - dt.timedelta(days=2))
+    riga.is_conditional_price = False
+    db_session.add(riga)
+    db_session.commit()
+
+    _giro(db_session, _snippet_condizionato("torna-1", 14500, True))
+
+    assert db_session.get(Listing, "torna-1").is_conditional_price is True
+    nuova = db_session.query(PriceHistory).filter_by(listing_id="torna-1", price=14500).one()
+    assert nuova.is_conditional_price is True

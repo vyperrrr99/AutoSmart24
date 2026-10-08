@@ -1,6 +1,6 @@
 # Documentazione per la BI: cosa leggere, e cosa in ciascun documento non è più vero
 
-Aggiornato al **12/08/2026**. Da leggere per primo.
+Tabella dello stato aggiornata al **08/10/2026**. Da leggere per primo.
 
 Sette documenti si sono accumulati fra il 31/07 e oggi. Alcuni contengono parti
 superate, e due contengono affermazioni che oggi sono **false** — non vaghe,
@@ -17,13 +17,15 @@ Se un documento contraddice questa tabella, ha torto il documento.
 |---|---|
 | database di riferimento | PostgreSQL locale, `autosmart24-postgres-1` |
 | **Supabase** | **abbandonato il 06/08**, non contiene più dati |
-| marche raccolte | 26 |
+| marche raccolte | **38** (12 aggiunte l'11/09) |
 | contenuto | **solo auto usate**: sotto i 1.000 km scartate alla fonte, oggi ne restano 0 |
-| annunci attivi | 257.923 (di cui 11.018 copie) |
-| venduti | 57.393 · quarantena 4.181 · rimossi 14.761 |
+| annunci attivi | 305.890 (di cui 13.838 copie) |
+| venduti | 312.230 · quarantena 4.980 · rimossi 63.521 |
 | stati di un annuncio | **quattro**: `active`, `sold`, `quarantine`, `removed` |
-| dotazioni e vernice | 12 colonne, copertura **26,7%** e in crescita, completa verso il 21/08 |
-| riclassificazione | ogni giorno alle 09:00, con file di esito da controllare |
+| dotazioni e vernice | copertura degli attivi **100%** |
+| riclassificazione | **a fine giro**, entro 5 minuti (dal 25/09), con file di esito da controllare |
+| prezzo con condizioni | `is_conditional_price` in `listings` e, dal 08/10, in `price_history` — vedi `BI-PREZZO-CONDIZIONATO.md` |
+| orari nel database | **UTC senza fuso**: le 20:00 lette nel DB sono le 22:00 italiane |
 
 ## I documenti, in ordine di quanto sono attuali
 
@@ -31,6 +33,7 @@ Se un documento contraddice questa tabella, ha torto il documento.
 
 | documento | di cosa parla |
 |---|---|
+| **`BI-PREZZO-CONDIZIONATO.md`** | il flag «Prezzo con condizioni», le due colonne e da quando sono affidabili |
 | **`RISPOSTA-ALLA-BI-11-08.md`** | il file di esito `stato/riclassificazione.json`, e cosa è stato consegnato |
 | **`BI-DOTAZIONI-E-VERNICE.md`** | le 12 colonne nuove, i due trabocchetti di etichetta, `NULL` ≠ `false` |
 | **`BI-DOTAZIONI-PRIMI-NUMERI.md`** | frequenze su 51.000 auto e l'avvertimento sui prezzi |

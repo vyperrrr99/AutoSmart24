@@ -139,6 +139,10 @@ class PriceHistory(Base):
     listing_id: Mapped[str] = mapped_column(String(36), ForeignKey("listings.id"), nullable=False, index=True)
     price: Mapped[int] = mapped_column(Integer, nullable=False)
     recorded_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
+    # Il flag «Prezzo con condizioni» nel momento in cui questo prezzo e' stato
+    # visto: distingue un ribasso vero da un prezzo diventato condizionato.
+    # NULL sulle righe scritte prima del 08/10/2026 (migrazione 0016).
+    is_conditional_price: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
 
 class ScrapeRun(Base):
