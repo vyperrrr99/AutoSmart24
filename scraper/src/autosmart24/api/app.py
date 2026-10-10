@@ -12,6 +12,7 @@ from autosmart24.config import BrandConfig, MVP_BRANDS
 from autosmart24.db.models import BrandCatalog, ScrapeEvent, TrackedBrand
 from autosmart24.db.session import make_engine, make_session_factory
 from autosmart24.queue_control import QueueController
+from autosmart24.rete import attendi_rete, e_errore_di_rete, rete_disponibile
 from autosmart24.run_manager import run_brand_sweep
 from autosmart24.scheduler import BrandRunGuard, BrandScheduler
 from autosmart24.scraping.brand_catalog import fetch_brand_catalog
@@ -96,6 +97,23 @@ def _requeue_brand_sweep(brand: BrandConfig) -> None:
     )
 
 
+# Quante volte una marca si riprende dopo che la rete e' tornata. Una rete che
+# va e viene non deve tenere ferma la coda all'infinito sulla stessa marca.
+MAX_RIPRESE_DOPO_RETE = 3
+
+
+def _evento_coda(brand: BrandConfig, level: str, message: str) -> None:
+    session = session_factory()
+    try:
+        session.add(ScrapeEvent(
+            run_id=None, brand=brand.display_name, level=level, message=message,
+            url=None, created_at=dt.datetime.utcnow(),
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+
 def _run_fn(brand: BrandConfig, is_retry: bool = False) -> None:
     if queue_controller.is_halted():
         # Exit before opening a client: with the queue halted after a block,
@@ -129,10 +147,31 @@ def _run_fn(brand: BrandConfig, is_retry: bool = False) -> None:
             if tracked is not None and tracked.year_from_years is not None:
                 year_from = dt.date.today().year - tracked.year_from_years
             try:
-                run = run_brand_sweep(
-                    session, _client_factory, brand,
-                    concurrency=CONCURRENCY, year_from=year_from, session_refresh_requests=SESSION_REFRESH_REQUESTS,
-                )
+                riprese = 0
+                while True:
+                    try:
+                        run = run_brand_sweep(
+                            session, _client_factory, brand,
+                            concurrency=CONCURRENCY, year_from=year_from,
+                            session_refresh_requests=SESSION_REFRESH_REQUESTS,
+                        )
+                        break
+                    except Exception as exc:
+                        # Un guasto di rete ferma la coda invece di
+                        # consumarla: si aspetta che la rete torni e si
+                        # riprende la stessa marca da capo. Vedi
+                        # autosmart24/rete.py per il 09/10/2026. Qualunque
+                        # altro errore, o una rete che non torna, prosegue
+                        # verso il ritentativo in fondo alla coda qui sotto.
+                        if riprese >= MAX_RIPRESE_DOPO_RETE or not e_errore_di_rete(exc):
+                            raise
+                        _evento_coda(brand, "warning", f"Rete assente ({exc}): la coda aspetta che torni")
+                        if not attendi_rete(rete_disponibile, time.sleep):
+                            _evento_coda(brand, "error", "Rete assente da oltre 3 ore: corsa chiusa")
+                            raise
+                        riprese += 1
+                        session.rollback()
+                        _evento_coda(brand, "info", "Rete tornata: riprendo la marca da capo")
             except Exception:
                 # run_brand_sweep's own last-resort handler already records
                 # status="error" on the run row and then deliberately

@@ -24,6 +24,7 @@ import datetime as dt
 import importlib
 import sys
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -395,3 +396,79 @@ def test_a_blocked_sweep_is_never_requeued(requeue_probe):
 def test_a_successful_sweep_is_not_requeued(requeue_probe):
     assert requeue_probe("success") == []
     assert requeue_probe.sweep_calls == ["success"]
+
+
+# --- guasto di rete: la coda aspetta invece di consumarsi (09/10/2026) --------
+
+
+@pytest.fixture()
+def sonda_rete(imported_app_module, monkeypatch):
+    """_run_fn con una corsa finta che fallisce per rete un certo numero di
+    volte e poi riesce, e con l'attesa della rete sostituita."""
+    from autosmart24.db.session import init_db
+
+    module = imported_app_module
+    init_db(module.engine)
+    accodati: list[dict] = []
+    monkeypatch.setattr(module.scheduler.scheduler, "add_job", lambda fn, **kw: accodati.append(kw))
+    module.run_guard.release("fiat")
+    stato = {"chiamate": 0, "attese": 0}
+
+    def prepara(*, fallimenti, errore, rete_torna=True):
+        stato.update(chiamate=0, attese=0)
+        accodati.clear()
+
+        def corsa_finta(*a, **k):
+            stato["chiamate"] += 1
+            if stato["chiamate"] <= fallimenti:
+                raise errore
+            return _FakeRun("success")
+
+        def attesa_finta(*a, **k):
+            stato["attese"] += 1
+            return rete_torna
+
+        monkeypatch.setattr(module, "run_brand_sweep", corsa_finta)
+        monkeypatch.setattr(module, "attendi_rete", attesa_finta)
+        return BrandConfig(slug="fiat", display_name="Fiat", make_id=28)
+
+    prepara.stato = stato
+    prepara.accodati = accodati
+    prepara.module = module
+    return prepara
+
+
+def test_un_guasto_di_rete_aspetta_e_riprende_la_stessa_marca(sonda_rete):
+    marca = sonda_rete(fallimenti=1, errore=httpx.ConnectError("Temporary failure in name resolution"))
+    sonda_rete.module._run_fn(marca)
+
+    assert sonda_rete.stato["attese"] == 1
+    assert sonda_rete.stato["chiamate"] == 2, "la marca va ripresa, non persa"
+    assert sonda_rete.accodati == [], "ripresa subito: niente rimessa in fondo alla coda"
+
+
+def test_se_la_rete_non_torna_entro_il_tetto_si_comporta_come_prima(sonda_rete):
+    marca = sonda_rete(fallimenti=99, errore=httpx.ConnectError("Temporary failure in name resolution"),
+                       rete_torna=False)
+    with pytest.raises(httpx.ConnectError):
+        sonda_rete.module._run_fn(marca)
+
+    assert sonda_rete.stato["chiamate"] == 1
+    assert len(sonda_rete.accodati) == 1, "rimessa in fondo alla coda una volta, come oggi"
+
+
+def test_un_errore_non_di_rete_non_aspetta(sonda_rete):
+    marca = sonda_rete(fallimenti=1, errore=RuntimeError("difetto del codice"))
+    with pytest.raises(RuntimeError):
+        sonda_rete.module._run_fn(marca)
+
+    assert sonda_rete.stato["attese"] == 0
+    assert sonda_rete.stato["chiamate"] == 1
+
+
+def test_una_rete_che_va_e_viene_non_tiene_ferma_la_coda_per_sempre(sonda_rete):
+    marca = sonda_rete(fallimenti=99, errore=httpx.ConnectError("Temporary failure in name resolution"))
+    with pytest.raises(httpx.ConnectError):
+        sonda_rete.module._run_fn(marca)
+
+    assert sonda_rete.stato["chiamate"] == sonda_rete.module.MAX_RIPRESE_DOPO_RETE + 1
