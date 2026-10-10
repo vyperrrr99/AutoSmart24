@@ -24,7 +24,9 @@ from autosmart24.db.models import ScrapeEvent, ScrapeRun, TrackedBrand  # noqa: 
 from autosmart24.networks import (  # noqa: E402
     SellerNetworks, collapse_duplicate_sales, deduplicate_networks,
 )
-from autosmart24.removal import reclassify_removals, resolve_quarantine  # noqa: E402
+from autosmart24.removal import (  # noqa: E402
+    reclassify_late_republications, reclassify_removals, resolve_quarantine,
+)
 
 
 def main() -> int:
@@ -35,6 +37,9 @@ def main() -> int:
     ap.add_argument("--since", default=None,
                     help="UTC start of the window (ISO, e.g. 2026-09-24T10:40:00);"
                          " riclassifica-notturna.sh passes the previous reclassification")
+    ap.add_argument("--ripubblicazioni-dal", default=None,
+                    help="UTC (ISO): riesamina per ripubblicazioni tardive le vendite da questa"
+                         " data invece che degli ultimi 30 giorni -- per il recupero dello storico")
     args = ap.parse_args()
 
     engine = create_engine(os.environ["DATABASE_URL"])
@@ -70,6 +75,14 @@ def main() -> int:
         marked = deduplicate_networks(session, nets)
         collapsed = collapse_duplicate_sales(session, since=since)
         changed = reclassify_removals(session, since=since)
+        # Le ripubblicazioni arrivate dopo la notte della vendita, che
+        # reclassify_removals non vede: ogni vendita resta osservata 30 giorni.
+        tardive = reclassify_late_republications(
+            session, now=dt.datetime.utcnow(),
+            since=dt.datetime.fromisoformat(args.ripubblicazioni_dal) if args.ripubblicazioni_dal else None,
+        )
+        if tardive:
+            changed["republished_late"] += tardive
 
         total = sum(changed.values())
         for reason, n in changed.most_common():

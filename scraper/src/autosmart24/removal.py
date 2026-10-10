@@ -27,7 +27,7 @@ from __future__ import annotations
 import datetime as dt
 from collections import Counter, defaultdict
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
@@ -58,6 +58,9 @@ class RemovalReason:
     # look real" is not verified, and the metric this project exists to
     # protect does not get the benefit of the doubt.
     REDIRECT_UNVERIFIED = "redirect_unverified"
+    # Lo stesso concessionario ha ripubblicato la stessa auto nei 30 giorni
+    # dopo la vendita -- vedi reclassify_late_republications.
+    REPUBLISHED_LATE = "republished_late"
 
 
 # How long a wholesale disappearance is held before absence is accepted as
@@ -271,3 +274,103 @@ def resolve_quarantine(session: Session, now: dt.datetime, days: int = QUARANTIN
         # absence, and a later reader should be able to tell the two apart.
         row.removal_reason = RemovalReason.QUARANTINE_EXPIRED
     return len(rows)
+
+
+# Criterio deciso dall'utente il 10/10/2026 sulla segnalazione della BI del
+# 28/09 e sulla misura del 05/10 (docs/analisi/2026-10-05-ripubblicazioni-
+# quale-criterio.md). La finestra parte due giorni PRIMA della vendita perche'
+# la sparizione la vediamo solo al passaggio successivo, mentre l'annuncio nuovo
+# puo' essere comparso nel frattempo.
+#
+# Sul +-2% la misura dice che, rispetto ai km identici, aggiunge circa 600 casi
+# su 40.000 vendite che sono quasi tutti coincidenze fra auto diverse (lo 0,15%
+# delle vendite): e' una scelta consapevole a favore di non perdere le
+# ripubblicazioni con i km ritoccati, non una svista.
+FINESTRA_RIPUBBLICAZIONE_GIORNI = 30
+ANTICIPO_RIPUBBLICAZIONE_GIORNI = 2
+TOLLERANZA_KM_RIPUBBLICAZIONE = 0.02
+
+
+def reclassify_late_republications(
+    session: Session, now: dt.datetime, since: dt.datetime | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Toglie dalle vendite quelle che il concessionario ha ripubblicato dopo.
+
+    reclassify_removals guarda solo gli annunci attivi la notte della vendita:
+    una ripubblicazione che arriva il giorno dopo non la vede mai, e lascia una
+    vendita inventata con un tempo di vendita di pochi giorni. Qui ogni vendita
+    resta sotto osservazione per 30 giorni.
+
+    `since` (default: now - 30 giorni) delimita le vendite da guardare: la
+    notte bastano quelle la cui finestra e' ancora aperta, il recupero dello
+    storico passa una data lontana. Restituisce quante vendite ha tolto.
+    """
+    finestra = dt.timedelta(days=FINESTRA_RIPUBBLICAZIONE_GIORNI)
+    anticipo = dt.timedelta(days=ANTICIPO_RIPUBBLICAZIONE_GIORNI)
+    if since is None:
+        since = now - finestra
+
+    vendite = session.execute(
+        select(
+            Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
+            Listing.first_registration, Listing.fuel, Listing.mileage_km,
+            Listing.sold_at, Listing.first_seen_at,
+        ).where(
+            Listing.status.in_(("sold", "quarantine")),
+            Listing.sold_at.is_not(None),
+            Listing.sold_at >= since,
+            Listing.dealer_id.is_not(None),
+            Listing.duplicate_of.is_(None),
+            Listing.mileage_km.is_not(None),
+        )
+    ).all()
+    if not vendite:
+        return 0
+
+    # Il bacino: tutto cio' che quei concessionari hanno pubblicato da poco
+    # prima della vendita piu' vecchia, qualunque sia il suo stato oggi -- una
+    # ripubblicazione poi venduta a sua volta resta la prova che la prima non
+    # lo era.
+    dealer_ids = {v.dealer_id for v in vendite}
+    dal = min(v.sold_at for v in vendite) - anticipo
+    per_chiave: dict[tuple, list[tuple[str, int, dt.datetime]]] = defaultdict(list)
+    for r in session.execute(
+        select(
+            Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
+            Listing.first_registration, Listing.fuel, Listing.mileage_km,
+            Listing.first_seen_at,
+        ).where(
+            Listing.dealer_id.in_(dealer_ids),
+            Listing.first_seen_at >= dal,
+            Listing.mileage_km.is_not(None),
+        )
+    ):
+        chiave = (r.dealer_id, r.brand, r.model, r.first_registration, r.fuel)
+        per_chiave[chiave].append((r.id, r.mileage_km, r.first_seen_at))
+
+    da_togliere = []
+    for v in vendite:
+        chiave = (v.dealer_id, v.brand, v.model, v.first_registration, v.fuel)
+        tolleranza = v.mileage_km * TOLLERANZA_KM_RIPUBBLICAZIONE
+        for rid, km, visto in per_chiave.get(chiave, ()):
+            if (
+                rid != v.id
+                and visto > v.first_seen_at
+                and v.sold_at - anticipo < visto <= v.sold_at + finestra
+                and abs(km - v.mileage_km) <= tolleranza
+            ):
+                da_togliere.append(v.id)
+                break
+
+    if dry_run or not da_togliere:
+        return len(da_togliere)
+    for i in range(0, len(da_togliere), 1000):
+        session.execute(
+            update(Listing)
+            .where(Listing.id.in_(da_togliere[i:i + 1000]))
+            .values(status="removed", sold_at=None,
+                    removal_reason=RemovalReason.REPUBLISHED_LATE)
+        )
+    session.flush()
+    return len(da_togliere)

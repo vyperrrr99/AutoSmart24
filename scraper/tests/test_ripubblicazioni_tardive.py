@@ -1,0 +1,141 @@
+"""Una vendita che il concessionario ripubblica nei 30 giorni dopo non era una vendita.
+
+La regola notturna (reclassify_removals) confronta una sparizione solo con gli
+annunci attivi la notte in cui viene dichiarata: una ripubblicazione che arriva
+il giorno dopo non la vede mai. Segnalato dalla BI il 28/09/2026 (a Roma un
+concessionario "vendeva" in 17 giorni, ma meta' erano ripubblicazioni) e
+misurato il 05/10: il 21% delle vendite dei concessionari dal 01/07.
+
+Criterio deciso dall'utente il 10/10/2026: stesso concessionario, marca,
+modello, immatricolazione e alimentazione, km entro +-2%, comparsa da 2 giorni
+prima a 30 giorni dopo la vendita.
+"""
+from __future__ import annotations
+
+import datetime as dt
+
+from autosmart24.db.models import Listing
+from autosmart24.removal import RemovalReason, reclassify_late_republications
+
+VENDUTA_IL = dt.datetime(2026, 9, 10, 12, 0)
+ORA = dt.datetime(2026, 10, 10, 12, 0)
+
+
+def _auto(session, listing_id, *, dealer=1, km=80000, fuel="Benzina", model="Panda",
+          year=2019, status="active", sold_at=None, visto=None, duplicate_of=None):
+    visto = visto or VENDUTA_IL - dt.timedelta(days=40)
+    session.add(Listing(
+        id=listing_id, brand="Fiat", model=model, fuel=fuel,
+        first_registration=dt.date(year, 1, 1), mileage_km=km, price=10000,
+        url=f"https://x/{listing_id}", dealer_id=dealer, duplicate_of=duplicate_of,
+        first_seen_at=visto, last_seen_at=visto, last_checked_at=visto,
+        status=status, sold_at=sold_at, detail_scraped=True,
+    ))
+
+
+def _venduta(session, listing_id="v", **kw):
+    _auto(session, listing_id, status="sold", sold_at=VENDUTA_IL, **kw)
+
+
+def _giorni(n):
+    return VENDUTA_IL + dt.timedelta(days=n)
+
+
+def test_una_ripubblicazione_tre_giorni_dopo_toglie_la_vendita(db_session):
+    _venduta(db_session)
+    _auto(db_session, "nuova", visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+    v = db_session.get(Listing, "v")
+    assert v.status == "removed"
+    assert v.removal_reason == RemovalReason.REPUBLISHED_LATE
+    assert v.sold_at is None, "la data di vendita va con la vendita"
+
+
+def test_i_km_entro_il_due_per_cento_bastano(db_session):
+    _venduta(db_session, km=80000)
+    _auto(db_session, "nuova", km=81500, visto=_giorni(5))   # +1,9%
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_oltre_il_due_per_cento_non_e_la_stessa_auto(db_session):
+    _venduta(db_session, km=80000)
+    _auto(db_session, "nuova", km=81700, visto=_giorni(5))   # +2,1%
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+    assert db_session.get(Listing, "v").status == "sold"
+
+
+def test_oltre_trenta_giorni_la_vendita_resta(db_session):
+    _venduta(db_session)
+    _auto(db_session, "nuova", visto=_giorni(31))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_un_annuncio_gia_visto_prima_dell_auto_venduta_non_e_una_ripubblicazione(db_session):
+    # Un gemello piu' vecchio dell'auto venduta e' un'altra auto, gia' gestita
+    # (o no) dalla regola notturna: questa regola cerca chi compare DOPO.
+    # La gemella sta dentro la finestra (meno di 2 giorni prima della vendita)
+    # ma e' comparsa prima dell'auto venduta: e' solo il controllo sul primo
+    # avvistamento a escluderla.
+    _venduta(db_session, visto=_giorni(-1))
+    _auto(db_session, "vecchia", visto=_giorni(-1.5))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_un_altro_concessionario_o_un_altro_modello_non_conta(db_session):
+    _venduta(db_session)
+    _auto(db_session, "altro-dealer", dealer=2, visto=_giorni(2))
+    _auto(db_session, "altro-modello", model="Tipo", visto=_giorni(2))
+    _auto(db_session, "altra-alimentazione", fuel="Diesel", visto=_giorni(2))
+    _auto(db_session, "altro-anno", year=2020, visto=_giorni(2))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_conta_anche_se_la_ripubblicazione_e_poi_sparita_a_sua_volta(db_session):
+    # Che la ripubblicazione si sia poi venduta non rende vera la prima vendita.
+    _venduta(db_session)
+    _auto(db_session, "nuova", visto=_giorni(2), status="sold",
+          sold_at=_giorni(20))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+    assert db_session.get(Listing, "nuova").status == "sold"
+
+
+def test_anche_una_quarantena_ripubblicata_non_era_una_vendita(db_session):
+    _auto(db_session, "q", status="quarantine", sold_at=VENDUTA_IL)
+    _auto(db_session, "nuova", visto=_giorni(4))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+    assert db_session.get(Listing, "q").status == "removed"
+
+
+def test_ogni_notte_guarda_solo_le_vendite_degli_ultimi_trenta_giorni(db_session):
+    # Venduta 40 giorni prima di ORA: la sua finestra e' chiusa, la notte non
+    # la riguarda piu' (lo storico lo copre il recupero, con since esplicito).
+    _auto(db_session, "vecchia-vendita", status="sold", sold_at=ORA - dt.timedelta(days=40))
+    _auto(db_session, "nuova", visto=ORA - dt.timedelta(days=38))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+    assert reclassify_late_republications(
+        db_session, now=ORA, since=ORA - dt.timedelta(days=60)) == 1
+
+
+def test_le_copie_non_sono_vendite_da_giudicare(db_session):
+    _venduta(db_session, "copia-venduta", duplicate_of="originale")
+    _auto(db_session, "nuova", visto=_giorni(2))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_dry_run_conta_senza_scrivere(db_session):
+    _venduta(db_session)
+    _auto(db_session, "nuova", visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA, dry_run=True) == 1
+    assert db_session.get(Listing, "v").status == "sold"
