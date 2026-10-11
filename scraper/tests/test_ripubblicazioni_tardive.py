@@ -6,9 +6,13 @@ il giorno dopo non la vede mai. Segnalato dalla BI il 28/09/2026 (a Roma un
 concessionario "vendeva" in 17 giorni, ma meta' erano ripubblicazioni) e
 misurato il 05/10: il 21% delle vendite dei concessionari dal 01/07.
 
-Criterio deciso dall'utente il 10/10/2026: stesso concessionario, marca,
-modello, immatricolazione e alimentazione, km entro +-2%, comparsa da 2 giorni
-prima a 30 giorni dopo la vendita.
+Criterio deciso dall'utente l'11/10/2026: stesso concessionario, marca,
+modello, immatricolazione, alimentazione e colore, km entro +-2%, comparsa da 2
+giorni prima a 30 giorni dopo la vendita. Il codice di magazzino del
+concessionario (cross_reference_id) conferma quando e' uguale; se e' presente su
+entrambi e diverso, le due auto sono distinte. Il primo criterio (10/10, senza
+colore e senza codice) ha tolto 1.504 vendite che con km solo "vicini" erano per
+meta' auto diverse: per questo il colore e il codice.
 """
 from __future__ import annotations
 
@@ -22,12 +26,14 @@ ORA = dt.datetime(2026, 10, 10, 12, 0)
 
 
 def _auto(session, listing_id, *, dealer=1, km=80000, fuel="Benzina", model="Panda",
-          year=2019, status="active", sold_at=None, visto=None, duplicate_of=None):
+          year=2019, status="active", sold_at=None, visto=None, duplicate_of=None,
+          colore="Bianco", rif=None):
     visto = visto or VENDUTA_IL - dt.timedelta(days=40)
     session.add(Listing(
         id=listing_id, brand="Fiat", model=model, fuel=fuel,
         first_registration=dt.date(year, 1, 1), mileage_km=km, price=10000,
         url=f"https://x/{listing_id}", dealer_id=dealer, duplicate_of=duplicate_of,
+        body_color=colore, cross_reference_id=rif,
         first_seen_at=visto, last_seen_at=visto, last_checked_at=visto,
         status=status, sold_at=sold_at, detail_scraped=True,
     ))
@@ -139,3 +145,60 @@ def test_dry_run_conta_senza_scrivere(db_session):
     db_session.commit()
     assert reclassify_late_republications(db_session, now=ORA, dry_run=True) == 1
     assert db_session.get(Listing, "v").status == "sold"
+
+
+# --- colore e codice di magazzino (criterio dell'11/10/2026) ---------------
+
+
+def test_un_colore_diverso_e_un_altra_auto(db_session):
+    _venduta(db_session, colore="Bianco")
+    _auto(db_session, "nuova", colore="Grigio", visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_senza_colore_sull_annuncio_nuovo_si_aspetta(db_session):
+    # Il colore arriva dal dettaglio, letto entro un giorno: la regola ha 30
+    # giorni di tempo e non decide su un'auto di cui non sa il colore.
+    _venduta(db_session)
+    _auto(db_session, "nuova", colore=None, visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_lo_stesso_codice_di_magazzino_conferma(db_session):
+    _venduta(db_session, km=80000, rif="1000502326")
+    _auto(db_session, "nuova", km=81500, rif="1000502326", visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_due_codici_di_magazzino_diversi_sono_due_auto_distinte(db_session):
+    # Anche con i km identici: il concessionario stesso le tiene separate.
+    _venduta(db_session, rif="1000502326")
+    _auto(db_session, "nuova", rif="1000502999", visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_un_codice_su_un_solo_annuncio_non_basta_a_escludere(db_session):
+    _venduta(db_session, rif="1000502326")
+    _auto(db_session, "nuova", rif=None, visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_un_codice_uguale_all_id_dell_annuncio_non_e_un_codice_di_magazzino(db_session):
+    # Lo 0,1% degli annunci porta come riferimento il proprio id: non dice nulla
+    # sull'auto, quindi non puo' nemmeno smentire la coppia.
+    _venduta(db_session, "v", rif="v")
+    _auto(db_session, "nuova", rif="nuova", visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_due_annunci_senza_colore_non_si_confermano_a_vicenda(db_session):
+    _venduta(db_session, colore=None)
+    _auto(db_session, "nuova", colore=None, visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 0

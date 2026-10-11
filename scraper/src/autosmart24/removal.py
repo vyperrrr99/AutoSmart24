@@ -276,19 +276,32 @@ def resolve_quarantine(session: Session, now: dt.datetime, days: int = QUARANTIN
     return len(rows)
 
 
-# Criterio deciso dall'utente il 10/10/2026 sulla segnalazione della BI del
+# Criterio deciso dall'utente l'11/10/2026, sulla segnalazione della BI del
 # 28/09 e sulla misura del 05/10 (docs/analisi/2026-10-05-ripubblicazioni-
-# quale-criterio.md). La finestra parte due giorni PRIMA della vendita perche'
-# la sparizione la vediamo solo al passaggio successivo, mentre l'annuncio nuovo
-# puo' essere comparso nel frattempo.
+# quale-criterio.md): stesso concessionario, marca, modello, immatricolazione,
+# alimentazione e COLORE, km entro +-2%. Il codice di magazzino del
+# concessionario conferma quando coincide e smentisce quando e' presente su
+# entrambi gli annunci ma diverso.
 #
-# Sul +-2% la misura dice che, rispetto ai km identici, aggiunge circa 600 casi
-# su 40.000 vendite che sono quasi tutti coincidenze fra auto diverse (lo 0,15%
-# delle vendite): e' una scelta consapevole a favore di non perdere le
-# ripubblicazioni con i km ritoccati, non una svista.
+# Il colore e il codice sono la correzione del primo criterio (10/10), che con
+# i soli km "vicini" ha tolto 1.504 vendite: dove il codice c'era su entrambi,
+# nel 55% dei casi era diverso -- auto gemelle dello stesso concessionario,
+# come gli stock di ex noleggio, non ripubblicazioni.
+#
+# La finestra parte due giorni PRIMA della vendita perche' la sparizione la
+# vediamo solo al passaggio successivo, mentre l'annuncio nuovo puo' essere
+# comparso nel frattempo.
 FINESTRA_RIPUBBLICAZIONE_GIORNI = 30
 ANTICIPO_RIPUBBLICAZIONE_GIORNI = 2
 TOLLERANZA_KM_RIPUBBLICAZIONE = 0.02
+
+
+def _codice_magazzino(riferimento: str | None, listing_id: str) -> str | None:
+    """Il codice che il concessionario da' all'auto nel suo gestionale. Un
+    riferimento uguale all'id dell'annuncio (0,1% dei casi) non lo e'."""
+    if not riferimento or riferimento == listing_id:
+        return None
+    return riferimento
 
 
 def reclassify_late_republications(
@@ -314,7 +327,8 @@ def reclassify_late_republications(
     vendite = session.execute(
         select(
             Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
-            Listing.first_registration, Listing.fuel, Listing.mileage_km,
+            Listing.first_registration, Listing.fuel, Listing.body_color,
+            Listing.cross_reference_id, Listing.mileage_km,
             Listing.sold_at, Listing.first_seen_at,
         ).where(
             Listing.status.in_(("sold", "quarantine")),
@@ -323,6 +337,7 @@ def reclassify_late_republications(
             Listing.dealer_id.is_not(None),
             Listing.duplicate_of.is_(None),
             Listing.mileage_km.is_not(None),
+            Listing.body_color.is_not(None),
         )
     ).all()
     if not vendite:
@@ -334,31 +349,39 @@ def reclassify_late_republications(
     # lo era.
     dealer_ids = {v.dealer_id for v in vendite}
     dal = min(v.sold_at for v in vendite) - anticipo
-    per_chiave: dict[tuple, list[tuple[str, int, dt.datetime]]] = defaultdict(list)
+    per_chiave: dict[tuple, list[tuple[str, int, dt.datetime, str | None]]] = defaultdict(list)
     for r in session.execute(
         select(
             Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
-            Listing.first_registration, Listing.fuel, Listing.mileage_km,
-            Listing.first_seen_at,
+            Listing.first_registration, Listing.fuel, Listing.body_color,
+            Listing.cross_reference_id, Listing.mileage_km, Listing.first_seen_at,
         ).where(
             Listing.dealer_id.in_(dealer_ids),
             Listing.first_seen_at >= dal,
             Listing.mileage_km.is_not(None),
+            # Il colore viene dal dettaglio: finche' manca, l'annuncio nuovo
+            # non puo' fare da prova. Le notti successive lo ritrovano.
+            Listing.body_color.is_not(None),
         )
     ):
-        chiave = (r.dealer_id, r.brand, r.model, r.first_registration, r.fuel)
-        per_chiave[chiave].append((r.id, r.mileage_km, r.first_seen_at))
+        chiave = (r.dealer_id, r.brand, r.model, r.first_registration, r.fuel, r.body_color)
+        per_chiave[chiave].append(
+            (r.id, r.mileage_km, r.first_seen_at, _codice_magazzino(r.cross_reference_id, r.id)))
 
     da_togliere = []
     for v in vendite:
-        chiave = (v.dealer_id, v.brand, v.model, v.first_registration, v.fuel)
+        chiave = (v.dealer_id, v.brand, v.model, v.first_registration, v.fuel, v.body_color)
         tolleranza = v.mileage_km * TOLLERANZA_KM_RIPUBBLICAZIONE
-        for rid, km, visto in per_chiave.get(chiave, ()):
+        codice = _codice_magazzino(v.cross_reference_id, v.id)
+        for rid, km, visto, codice_nuovo in per_chiave.get(chiave, ()):
             if (
                 rid != v.id
                 and visto > v.first_seen_at
                 and v.sold_at - anticipo < visto <= v.sold_at + finestra
                 and abs(km - v.mileage_km) <= tolleranza
+                # Due codici di magazzino diversi: il concessionario stesso le
+                # tiene come due auto distinte.
+                and not (codice and codice_nuovo and codice != codice_nuovo)
             ):
                 da_togliere.append(v.id)
                 break
