@@ -116,6 +116,8 @@ def test_a_republished_ad_is_recognised_by_reference_and_fingerprint_together(db
     row = db_session.get(Listing, "old")
     assert row.status == "removed"
     assert row.removal_reason == RemovalReason.REPUBLISHED
+    # Quale annuncio la continua (richiesta BI del 12/10/2026).
+    assert row.republished_as == "new"
 
 
 def test_a_recycled_reference_on_a_different_car_is_not_a_republication(db_session):

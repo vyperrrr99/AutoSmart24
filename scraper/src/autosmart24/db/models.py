@@ -121,6 +121,10 @@ class Listing(Base):
     # When several seller identities publish the same car, the copies point at
     # one canonical listing. NULL means "this is the one to count".
     duplicate_of: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # Per le vendite tolte perche' ripubblicate (removal_reason republished o
+    # republished_late): l'id dell'annuncio che continua la stessa auto. La BI
+    # ci fa partire il tempo di vendita dal primo annuncio della catena.
+    republished_as: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     # Dove il sito ci ha mandati invece di rispondere: pagina di lista del
     # modello, o l'annuncio di un'altra auto sul nostro id riusato. Raccolto

@@ -178,6 +178,7 @@ def reclassify_removals(session: Session, since: dt.datetime) -> Counter:
             for candidate in alive_by_reference.get((row.dealer_id, row.cross_reference_id), []):
                 if _fingerprint(candidate) == _fingerprint(row):
                     reason = RemovalReason.REPUBLISHED
+                    row.republished_as = candidate.id
                     break
 
         if reason is None and alive_by_fingerprint.get(_fingerprint(row)):
@@ -304,51 +305,27 @@ def _codice_magazzino(riferimento: str | None, listing_id: str) -> str | None:
     return riferimento
 
 
-def reclassify_late_republications(
-    session: Session, now: dt.datetime, since: dt.datetime | None = None,
-    dry_run: bool = False,
-) -> int:
-    """Toglie dalle vendite quelle che il concessionario ha ripubblicato dopo.
+def _trova_successori(session: Session, vendite) -> dict[str, str]:
+    """Per ogni vendita, il primo annuncio comparso dopo che e' la stessa auto.
 
-    reclassify_removals guarda solo gli annunci attivi la notte della vendita:
-    una ripubblicazione che arriva il giorno dopo non la vede mai, e lascia una
-    vendita inventata con un tempo di vendita di pochi giorni. Qui ogni vendita
-    resta sotto osservazione per 30 giorni.
-
-    `since` (default: now - 30 giorni) delimita le vendite da guardare: la
-    notte bastano quelle la cui finestra e' ancora aperta, il recupero dello
-    storico passa una data lontana. Restituisce quante vendite ha tolto.
+    `vendite` porta per ciascuna: id, dealer_id, brand, model,
+    first_registration, fuel, body_color, cross_reference_id, mileage_km,
+    first_seen_at e `quando`, il momento della sparizione. Restituisce
+    {id della vendita: id del successore}. E' l'unico posto in cui vive il
+    criterio: la regola notturna e il riempimento di republished_as lo
+    condividono.
     """
+    if not vendite:
+        return {}
     finestra = dt.timedelta(days=FINESTRA_RIPUBBLICAZIONE_GIORNI)
     anticipo = dt.timedelta(days=ANTICIPO_RIPUBBLICAZIONE_GIORNI)
-    if since is None:
-        since = now - finestra
-
-    vendite = session.execute(
-        select(
-            Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
-            Listing.first_registration, Listing.fuel, Listing.body_color,
-            Listing.cross_reference_id, Listing.mileage_km,
-            Listing.sold_at, Listing.first_seen_at,
-        ).where(
-            Listing.status.in_(("sold", "quarantine")),
-            Listing.sold_at.is_not(None),
-            Listing.sold_at >= since,
-            Listing.dealer_id.is_not(None),
-            Listing.duplicate_of.is_(None),
-            Listing.mileage_km.is_not(None),
-            Listing.body_color.is_not(None),
-        )
-    ).all()
-    if not vendite:
-        return 0
 
     # Il bacino: tutto cio' che quei concessionari hanno pubblicato da poco
-    # prima della vendita piu' vecchia, qualunque sia il suo stato oggi -- una
-    # ripubblicazione poi venduta a sua volta resta la prova che la prima non
-    # lo era.
+    # prima della sparizione piu' vecchia, qualunque sia il suo stato oggi --
+    # una ripubblicazione poi venduta a sua volta resta la prova che la prima
+    # non lo era.
     dealer_ids = {v.dealer_id for v in vendite}
-    dal = min(v.sold_at for v in vendite) - anticipo
+    dal = min(v.quando for v in vendite) - anticipo
     per_chiave: dict[tuple, list[tuple[str, int, dt.datetime, str | None]]] = defaultdict(list)
     for r in session.execute(
         select(
@@ -367,8 +344,11 @@ def reclassify_late_republications(
         chiave = (r.dealer_id, r.brand, r.model, r.first_registration, r.fuel, r.body_color)
         per_chiave[chiave].append(
             (r.id, r.mileage_km, r.first_seen_at, _codice_magazzino(r.cross_reference_id, r.id)))
+    # Il successore e' il primo comparso: l'anello seguente della catena.
+    for candidati in per_chiave.values():
+        candidati.sort(key=lambda c: c[2])
 
-    da_togliere = []
+    successori: dict[str, str] = {}
     for v in vendite:
         chiave = (v.dealer_id, v.brand, v.model, v.first_registration, v.fuel, v.body_color)
         tolleranza = v.mileage_km * TOLLERANZA_KM_RIPUBBLICAZIONE
@@ -377,23 +357,84 @@ def reclassify_late_republications(
             if (
                 rid != v.id
                 and visto > v.first_seen_at
-                and v.sold_at - anticipo < visto <= v.sold_at + finestra
+                and v.quando - anticipo < visto <= v.quando + finestra
                 and abs(km - v.mileage_km) <= tolleranza
                 # Due codici di magazzino diversi: il concessionario stesso le
                 # tiene come due auto distinte.
                 and not (codice and codice_nuovo and codice != codice_nuovo)
             ):
-                da_togliere.append(v.id)
+                successori[v.id] = rid
                 break
+    return successori
 
-    if dry_run or not da_togliere:
-        return len(da_togliere)
-    for i in range(0, len(da_togliere), 1000):
-        session.execute(
-            update(Listing)
-            .where(Listing.id.in_(da_togliere[i:i + 1000]))
-            .values(status="removed", sold_at=None,
-                    removal_reason=RemovalReason.REPUBLISHED_LATE)
+
+_COLONNE_VENDITA = (
+    Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
+    Listing.first_registration, Listing.fuel, Listing.body_color,
+    Listing.cross_reference_id, Listing.mileage_km, Listing.first_seen_at,
+)
+
+
+def reclassify_late_republications(
+    session: Session, now: dt.datetime, since: dt.datetime | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Toglie dalle vendite quelle che il concessionario ha ripubblicato dopo.
+
+    reclassify_removals guarda solo gli annunci attivi la notte della vendita:
+    una ripubblicazione che arriva il giorno dopo non la vede mai, e lascia una
+    vendita inventata con un tempo di vendita di pochi giorni. Qui ogni vendita
+    resta sotto osservazione per FINESTRA_RIPUBBLICAZIONE_GIORNI giorni.
+
+    `since` (default: now - la finestra) delimita le vendite da guardare: la
+    notte bastano quelle la cui finestra e' ancora aperta, il recupero dello
+    storico passa una data lontana. Restituisce quante vendite ha tolto; per
+    ognuna scrive in republished_as l'annuncio che la continua.
+    """
+    if since is None:
+        since = now - dt.timedelta(days=FINESTRA_RIPUBBLICAZIONE_GIORNI)
+    vendite = session.execute(
+        select(*_COLONNE_VENDITA, Listing.sold_at.label("quando")).where(
+            Listing.status.in_(("sold", "quarantine")),
+            Listing.sold_at.is_not(None),
+            Listing.sold_at >= since,
+            Listing.dealer_id.is_not(None),
+            Listing.duplicate_of.is_(None),
+            Listing.mileage_km.is_not(None),
+            Listing.body_color.is_not(None),
         )
+    ).all()
+    successori = _trova_successori(session, vendite)
+    if dry_run or not successori:
+        return len(successori)
+    session.execute(update(Listing), [
+        {"id": vid, "status": "removed", "sold_at": None,
+         "removal_reason": RemovalReason.REPUBLISHED_LATE, "republished_as": sid}
+        for vid, sid in successori.items()
+    ])
     session.flush()
-    return len(da_togliere)
+    return len(successori)
+
+
+def fill_republished_as(session: Session, dry_run: bool = False) -> int:
+    """Scrive il successore sulle vendite tolte come republished_late prima che
+    la colonna esistesse (dall'11/10/2026). Il loro sold_at e' gia' stato
+    cancellato, quindi il momento della sparizione e' l'ultimo avvistamento:
+    lo spostamento e' di qualche ora, contro una finestra di settimane."""
+    vendite = session.execute(
+        select(*_COLONNE_VENDITA, Listing.last_seen_at.label("quando")).where(
+            Listing.removal_reason == RemovalReason.REPUBLISHED_LATE,
+            Listing.republished_as.is_(None),
+            Listing.dealer_id.is_not(None),
+            Listing.mileage_km.is_not(None),
+            Listing.body_color.is_not(None),
+        )
+    ).all()
+    successori = _trova_successori(session, vendite)
+    if dry_run or not successori:
+        return len(successori)
+    session.execute(update(Listing), [
+        {"id": vid, "republished_as": sid} for vid, sid in successori.items()
+    ])
+    session.flush()
+    return len(successori)

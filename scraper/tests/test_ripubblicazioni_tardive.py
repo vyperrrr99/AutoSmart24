@@ -19,7 +19,7 @@ from __future__ import annotations
 import datetime as dt
 
 from autosmart24.db.models import Listing
-from autosmart24.removal import RemovalReason, reclassify_late_republications
+from autosmart24.removal import RemovalReason, fill_republished_as, reclassify_late_republications
 
 VENDUTA_IL = dt.datetime(2026, 9, 10, 12, 0)
 ORA = dt.datetime(2026, 10, 10, 12, 0)
@@ -202,3 +202,42 @@ def test_due_annunci_senza_colore_non_si_confermano_a_vicenda(db_session):
     _auto(db_session, "nuova", colore=None, visto=_giorni(3))
     db_session.commit()
     assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+# --- republished_as: quale annuncio continua la catena (richiesta BI 12/10) ----
+
+
+def test_la_vendita_tolta_dice_quale_annuncio_la_continua(db_session):
+    _venduta(db_session)
+    _auto(db_session, "seconda", visto=_giorni(5))
+    _auto(db_session, "prima", visto=_giorni(1))
+    db_session.commit()
+
+    reclassify_late_republications(db_session, now=ORA)
+    # Il successore e' il primo comparso dopo la vendita: l'anello seguente.
+    assert db_session.get(Listing, "v").republished_as == "prima"
+
+
+def test_le_vendite_gia_tolte_ricevono_il_successore(db_session):
+    # Tolte prima che la colonna esistesse: sold_at e' gia' stato cancellato,
+    # quindi il riferimento temporale e' l'ultimo avvistamento.
+    _auto(db_session, "tolta", status="removed", visto=_giorni(-40))
+    db_session.flush()
+    riga = db_session.get(Listing, "tolta")
+    riga.removal_reason = RemovalReason.REPUBLISHED_LATE
+    riga.last_seen_at = VENDUTA_IL
+    _auto(db_session, "successore", visto=_giorni(3))
+    db_session.commit()
+
+    assert fill_republished_as(db_session) == 1
+    riga = db_session.get(Listing, "tolta")
+    assert riga.republished_as == "successore"
+    assert riga.status == "removed"
+
+
+def test_il_dry_run_non_scrive_nemmeno_il_successore(db_session):
+    _venduta(db_session)
+    _auto(db_session, "nuova", visto=_giorni(3))
+    db_session.commit()
+    reclassify_late_republications(db_session, now=ORA, dry_run=True)
+    assert db_session.get(Listing, "v").republished_as is None
