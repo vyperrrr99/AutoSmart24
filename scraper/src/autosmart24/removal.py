@@ -58,7 +58,7 @@ class RemovalReason:
     # look real" is not verified, and the metric this project exists to
     # protect does not get the benefit of the doubt.
     REDIRECT_UNVERIFIED = "redirect_unverified"
-    # Lo stesso concessionario ha ripubblicato la stessa auto nei 30 giorni
+    # Lo stesso concessionario ha ripubblicato la stessa auto nei 60 giorni
     # dopo la vendita -- vedi reclassify_late_republications.
     REPUBLISHED_LATE = "republished_late"
 
@@ -292,7 +292,18 @@ def resolve_quarantine(session: Session, now: dt.datetime, days: int = QUARANTIN
 # La finestra parte due giorni PRIMA della vendita perche' la sparizione la
 # vediamo solo al passaggio successivo, mentre l'annuncio nuovo puo' essere
 # comparso nel frattempo.
-FINESTRA_RIPUBBLICAZIONE_GIORNI = 30
+# 60 giorni deciso dall'utente il 16/10/2026. La misura sulle vendite del
+# 25/07-17/08: oltre i 30 giorni ricompare ancora l'8% delle ripubblicazioni
+# trovate entro 60 (802 fra 31 e 45 giorni, 331 fra 46 e 60). La fascia 46-60
+# ha un ritmo basso e costante (~22 al giorno) piu' simile alle coincidenze che
+# alle ripubblicazioni: e' una scelta a favore di non perderne, e il campione
+# era agosto, gonfiato dalle chiusure estive. Da rimisurare a dicembre sulle
+# vendite di settembre-ottobre.
+FINESTRA_RIPUBBLICAZIONE_GIORNI = 60
+# Ogni notte si ricontrollano le vendite degli ultimi 6 mesi, non solo quelle
+# con la finestra ancora aperta: costa pochi secondi, e una ripubblicazione
+# persa una notte viene ripresa la successiva.
+RICONTROLLO_GIORNI = 183
 ANTICIPO_RIPUBBLICAZIONE_GIORNI = 2
 TOLLERANZA_KM_RIPUBBLICAZIONE = 0.02
 
@@ -386,13 +397,13 @@ def reclassify_late_republications(
     vendita inventata con un tempo di vendita di pochi giorni. Qui ogni vendita
     resta sotto osservazione per FINESTRA_RIPUBBLICAZIONE_GIORNI giorni.
 
-    `since` (default: now - la finestra) delimita le vendite da guardare: la
-    notte bastano quelle la cui finestra e' ancora aperta, il recupero dello
-    storico passa una data lontana. Restituisce quante vendite ha tolto; per
+    `since` (default: now - RICONTROLLO_GIORNI) delimita le vendite da
+    guardare: la notte gli ultimi 6 mesi, il recupero dello storico una data
+    piu' lontana. Restituisce quante vendite ha tolto; per
     ognuna scrive in republished_as l'annuncio che la continua.
     """
     if since is None:
-        since = now - dt.timedelta(days=FINESTRA_RIPUBBLICAZIONE_GIORNI)
+        since = now - dt.timedelta(days=RICONTROLLO_GIORNI)
     vendite = session.execute(
         select(*_COLONNE_VENDITA, Listing.sold_at.label("quando")).where(
             Listing.status.in_(("sold", "quarantine")),

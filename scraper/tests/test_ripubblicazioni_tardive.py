@@ -74,11 +74,19 @@ def test_oltre_il_due_per_cento_non_e_la_stessa_auto(db_session):
     assert db_session.get(Listing, "v").status == "sold"
 
 
-def test_oltre_trenta_giorni_la_vendita_resta(db_session):
+def test_fino_a_sessanta_giorni_e_una_ripubblicazione(db_session):
+    # Finestra portata da 30 a 60 giorni dall'utente il 16/10/2026.
     _venduta(db_session)
-    _auto(db_session, "nuova", visto=_giorni(31))
+    _auto(db_session, "nuova", visto=_giorni(59))
     db_session.commit()
-    assert reclassify_late_republications(db_session, now=ORA) == 0
+    assert reclassify_late_republications(db_session, now=_giorni(70)) == 1
+
+
+def test_oltre_sessanta_giorni_la_vendita_resta(db_session):
+    _venduta(db_session)
+    _auto(db_session, "nuova", visto=_giorni(61))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=_giorni(70)) == 0
 
 
 def test_un_annuncio_gia_visto_prima_dell_auto_venduta_non_e_una_ripubblicazione(db_session):
@@ -121,15 +129,23 @@ def test_anche_una_quarantena_ripubblicata_non_era_una_vendita(db_session):
     assert db_session.get(Listing, "q").status == "removed"
 
 
-def test_ogni_notte_guarda_solo_le_vendite_degli_ultimi_trenta_giorni(db_session):
-    # Venduta 40 giorni prima di ORA: la sua finestra e' chiusa, la notte non
-    # la riguarda piu' (lo storico lo copre il recupero, con since esplicito).
-    _auto(db_session, "vecchia-vendita", status="sold", sold_at=ORA - dt.timedelta(days=40))
-    _auto(db_session, "nuova", visto=ORA - dt.timedelta(days=38))
+def test_ogni_notte_ricontrolla_gli_ultimi_sei_mesi(db_session):
+    # Una ripubblicazione persa una notte (guasto, giro saltato, un difetto
+    # come la finestra delle 12 marche) viene ripresa la notte dopo: ogni notte
+    # si ricontrollano le vendite degli ultimi 6 mesi, non solo quelle con la
+    # finestra ancora aperta. Deciso dall'utente il 16/10/2026.
+    _auto(db_session, "di-cinque-mesi", status="sold", sold_at=ORA - dt.timedelta(days=150),
+          visto=ORA - dt.timedelta(days=180))
+    _auto(db_session, "sua-ripubblicazione", visto=ORA - dt.timedelta(days=148))
+    _auto(db_session, "di-sette-mesi", status="sold", sold_at=ORA - dt.timedelta(days=210), km=50000,
+          visto=ORA - dt.timedelta(days=240))
+    _auto(db_session, "sua-ripubblicazione-2", visto=ORA - dt.timedelta(days=208), km=50000)
     db_session.commit()
-    assert reclassify_late_republications(db_session, now=ORA) == 0
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+    assert db_session.get(Listing, "di-cinque-mesi").status == "removed"
+    assert db_session.get(Listing, "di-sette-mesi").status == "sold"
     assert reclassify_late_republications(
-        db_session, now=ORA, since=ORA - dt.timedelta(days=60)) == 1
+        db_session, now=ORA, since=ORA - dt.timedelta(days=365)) == 1
 
 
 def test_le_copie_non_sono_vendite_da_giudicare(db_session):

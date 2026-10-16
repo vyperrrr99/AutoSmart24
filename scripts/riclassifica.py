@@ -39,7 +39,7 @@ def main() -> int:
                          " riclassifica-notturna.sh passes the previous reclassification")
     ap.add_argument("--ripubblicazioni-dal", default=None,
                     help="UTC (ISO): riesamina per ripubblicazioni tardive le vendite da questa"
-                         " data invece che degli ultimi 30 giorni -- per il recupero dello storico")
+                         " data invece che degli ultimi 6 mesi -- per il recupero dello storico")
     args = ap.parse_args()
 
     engine = create_engine(os.environ["DATABASE_URL"])
@@ -76,7 +76,8 @@ def main() -> int:
         collapsed = collapse_duplicate_sales(session, since=since)
         changed = reclassify_removals(session, since=since)
         # Le ripubblicazioni arrivate dopo la notte della vendita, che
-        # reclassify_removals non vede: ogni vendita resta osservata 30 giorni.
+        # reclassify_removals non vede: ogni vendita resta osservata 60 giorni,
+        # e ogni notte si ricontrollano gli ultimi 6 mesi.
         tardive = reclassify_late_republications(
             session, now=dt.datetime.utcnow(),
             since=dt.datetime.fromisoformat(args.ripubblicazioni_dal) if args.ripubblicazioni_dal else None,
