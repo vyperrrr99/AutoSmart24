@@ -46,6 +46,9 @@ class Listing(Base):
     first_registration: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
     mileage_km: Mapped[int | None] = mapped_column(Integer, nullable=True)
     power_kw: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # La BI riconosce le versioni sportive (i20 N, GR Yaris, Fiesta ST...) dalla
+    # potenza: cambiare fonte o unita' di questo campo va concordato con loro
+    # prima (messaggio BI del 19/10/2026).
     power_cv: Mapped[int | None] = mapped_column(Integer, nullable=True)
     displacement_ccm: Mapped[int | None] = mapped_column(Integer, nullable=True)
     body_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
