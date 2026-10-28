@@ -27,7 +27,7 @@ Se un documento contraddice questa tabella, ha torto il documento.
 | prezzo con condizioni | `is_conditional_price` in `listings` e, dal 08/10, in `price_history` — vedi `BI-PREZZO-CONDIZIONATO.md` |
 | orari nel database | **UTC senza fuso**: le 20:00 lette nel DB sono le 22:00 italiane |
 | ripubblicazioni | `removal_reason = 'republished_late'`: tolta perché lo stesso concessionario ha ripubblicato l'auto entro 30 giorni (stessi marca, modello, immatricolazione, alimentazione, colore, km ±2%; il codice di magazzino conferma o smentisce). Ricalcolata su tutto lo storico il 16/10/2026 |
-| `republished_as` | dal 16/10/2026: per `republished` e `republished_late`, l'id dell'annuncio che continua la stessa auto |
+| `republished_as` | dal 16/10/2026: per `republished` e `republished_late`, l'id dell'annuncio che continua la stessa auto. Il 28/10 riempito anche sui `republished` precedenti alla colonna (11.434 su 11.525); vuoto sugli annunci attivi |
 
 ## I documenti, in ordine di quanto sono attuali
 
