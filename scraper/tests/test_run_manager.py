@@ -1793,3 +1793,53 @@ def test_un_annuncio_tornato_da_venduto_riprende_il_flag_della_lista(db_session)
     assert db_session.get(Listing, "torna-1").is_conditional_price is True
     nuova = db_session.query(PriceHistory).filter_by(listing_id="torna-1", price=14500).one()
     assert nuova.is_conditional_price is True
+
+
+# --- un annuncio che torna in vendita lascia i legami di quando era fuori ----
+
+
+def test_un_annuncio_tornato_in_vendita_perde_il_successore(db_session):
+    # republished_as dice quale annuncio continuava una vendita tolta: se
+    # l'annuncio torna, la vendita non c'e' piu' e il legame nemmeno.
+    riga = _existing_listing("torna-1", 15000, status="removed")
+    riga.removal_reason = "republished_late"
+    riga.republished_as = "successore"
+    db_session.add(riga)
+    db_session.commit()
+
+    _giro(db_session, _fake_snippet("torna-1", 15000))
+
+    riga = db_session.get(Listing, "torna-1")
+    assert riga.status == "active"
+    assert riga.republished_as is None
+
+
+def test_una_copia_tornata_in_vendita_punta_all_originale(db_session):
+    # Fuori vendita una copia tiene il duplicate_of di allora, e intanto il suo
+    # originale puo' essere diventato a sua volta una copia (segnalato dalla BI
+    # il 26/10: 44 annunci attivi puntavano a una copia).
+    db_session.add(_existing_listing("orig", 15000))
+    mezzo = _existing_listing("mezzo", 15000)
+    mezzo.duplicate_of = "orig"
+    torna = _existing_listing("torna-1", 15000, status="removed")
+    torna.duplicate_of = "mezzo"
+    db_session.add_all([mezzo, torna])
+    db_session.commit()
+
+    _giro(db_session, _fake_snippet("torna-1", 15000), _fake_snippet("orig", 15000),
+          _fake_snippet("mezzo", 15000))
+
+    assert db_session.get(Listing, "torna-1").duplicate_of == "orig"
+
+
+def test_una_copia_il_cui_originale_puntava_a_lei_torna_originale(db_session):
+    altra = _existing_listing("altra", 15000, status="removed")
+    altra.duplicate_of = "torna-1"
+    torna = _existing_listing("torna-1", 15000, status="removed")
+    torna.duplicate_of = "altra"
+    db_session.add_all([altra, torna])
+    db_session.commit()
+
+    _giro(db_session, _fake_snippet("torna-1", 15000))
+
+    assert db_session.get(Listing, "torna-1").duplicate_of is None

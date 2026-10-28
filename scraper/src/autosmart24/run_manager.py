@@ -12,6 +12,7 @@ from autosmart24.config import DETAIL_PAGES_PER_RUN, MIN_USED_CAR_KM, BrandConfi
 from autosmart24.db.dealers import upsert_dealer
 from autosmart24.db.models import Dealer, Listing, PriceHistory, ScrapeEvent, ScrapeRun
 from autosmart24.equipment import COLUMNS as EQUIPMENT_COLUMNS
+from autosmart24.networks import resolve_canonical
 from autosmart24.scraping.change_detection import diff_sweep
 from autosmart24.scraping.concurrency import run_worker_pool
 from autosmart24.scraping.coverage import assess_coverage
@@ -413,6 +414,12 @@ def run_brand_sweep(
                         row.status = "active"
                         row.sold_at = None
                         row.removal_reason = None
+                        # Legami di quando era fuori vendita: il successore di
+                        # una vendita che non c'e' piu', e una copia che
+                        # potrebbe puntare a un'altra copia.
+                        row.republished_as = None
+                        if row.duplicate_of is not None:
+                            row.duplicate_of = resolve_canonical(session, row.id, row.duplicate_of)
                         row.cross_reference_id = snippet["cross_reference_id"]
                         row.brand = snippet["brand"] or brand.display_name
                         row.model = snippet["model"]

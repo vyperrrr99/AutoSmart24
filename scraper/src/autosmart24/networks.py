@@ -130,6 +130,26 @@ def deduplicate_networks(session: Session, networks: SellerNetworks) -> int:
     return marked
 
 
+def resolve_canonical(session: Session, listing_id: str, points_to: str | None) -> str | None:
+    """Where a listing coming back on sale should point.
+
+    Off sale, a copy keeps the duplicate_of it had then, and meanwhile its
+    canonical may have become a copy itself. Back on sale it would point at a
+    copy until the nightly pass, so the chain is followed to its end. A chain
+    that leads back to the listing makes it the canonical.
+    """
+    seen = {listing_id}
+    while points_to is not None:
+        if points_to in seen:
+            return None
+        seen.add(points_to)
+        target = session.get(Listing, points_to)
+        if target is None or target.duplicate_of is None:
+            return points_to
+        points_to = target.duplicate_of
+    return None
+
+
 def collapse_duplicate_sales(session: Session, since: dt.datetime) -> int:
     """When copies of one car disappear together, keep one sale. Returns the
     number of copies demoted.

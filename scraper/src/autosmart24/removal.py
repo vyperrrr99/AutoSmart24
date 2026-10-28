@@ -449,3 +449,54 @@ def fill_republished_as(session: Session, dry_run: bool = False) -> int:
     ])
     session.flush()
     return len(successori)
+
+
+def fill_republished_as_nightly(session: Session, dry_run: bool = False) -> int:
+    """Scrive il successore sulle vendite tolte come republished dalla regola
+    notturna prima che la colonna esistesse (richiesta BI 26/10/2026).
+
+    Stesso criterio di reclassify_removals: concessionario, codice di
+    magazzino e impronta. Quella notte il successore era attivo; oggi puo'
+    essere in qualunque stato, quindi si cerca fra tutti, ma solo fra gli
+    annunci comparsi dopo quello tolto. Il primo comparso continua la catena.
+    """
+    colonne = (
+        Listing.id, Listing.dealer_id, Listing.cross_reference_id, Listing.brand,
+        Listing.model, Listing.first_registration, Listing.fuel, Listing.drive_train,
+        Listing.mileage_km, Listing.first_seen_at,
+    )
+    vendite = session.execute(
+        select(*colonne).where(
+            Listing.removal_reason == RemovalReason.REPUBLISHED,
+            Listing.republished_as.is_(None),
+            Listing.dealer_id.is_not(None),
+            Listing.cross_reference_id.is_not(None),
+        )
+    ).all()
+    if not vendite:
+        return 0
+
+    per_codice: dict[tuple, list] = defaultdict(list)
+    for riga in session.execute(
+        select(*colonne)
+        .where(
+            Listing.dealer_id.in_({v.dealer_id for v in vendite}),
+            Listing.cross_reference_id.is_not(None),
+        )
+        .order_by(Listing.first_seen_at, Listing.id)
+    ):
+        per_codice[(riga.dealer_id, riga.cross_reference_id)].append(riga)
+
+    successori = {}
+    for v in vendite:
+        for c in per_codice[(v.dealer_id, v.cross_reference_id)]:
+            if c.first_seen_at > v.first_seen_at and _fingerprint(c) == _fingerprint(v):
+                successori[v.id] = c.id
+                break
+    if dry_run or not successori:
+        return len(successori)
+    session.execute(update(Listing), [
+        {"id": vid, "republished_as": sid} for vid, sid in successori.items()
+    ])
+    session.flush()
+    return len(successori)

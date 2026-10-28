@@ -19,7 +19,9 @@ from __future__ import annotations
 import datetime as dt
 
 from autosmart24.db.models import Listing
-from autosmart24.removal import RemovalReason, fill_republished_as, reclassify_late_republications
+from autosmart24.removal import (
+    RemovalReason, fill_republished_as, fill_republished_as_nightly, reclassify_late_republications,
+)
 
 VENDUTA_IL = dt.datetime(2026, 9, 10, 12, 0)
 ORA = dt.datetime(2026, 10, 10, 12, 0)
@@ -257,3 +259,52 @@ def test_il_dry_run_non_scrive_nemmeno_il_successore(db_session):
     db_session.commit()
     reclassify_late_republications(db_session, now=ORA, dry_run=True)
     assert db_session.get(Listing, "v").republished_as is None
+
+
+# --- republished_as per le republished della regola notturna (richiesta BI 26/10)
+
+
+def _tolta_di_notte(session, listing_id="tolta", **kw):
+    _auto(session, listing_id, status="removed", rif="R1", **kw)
+    session.flush()
+    session.get(Listing, listing_id).removal_reason = RemovalReason.REPUBLISHED
+
+
+def test_le_republished_vecchie_ricevono_il_successore(db_session):
+    _tolta_di_notte(db_session)
+    _auto(db_session, "seconda", rif="R1", status="sold", visto=_giorni(5))
+    _auto(db_session, "prima", rif="R1", status="removed", visto=_giorni(1))
+    db_session.commit()
+
+    # Qualunque stato abbia oggi: di notte era attivo. Il primo comparso
+    # continua la catena.
+    assert fill_republished_as_nightly(db_session) == 1
+    assert db_session.get(Listing, "tolta").republished_as == "prima"
+    assert fill_republished_as_nightly(db_session) == 0
+
+
+def test_il_successore_notturno_vuole_codice_e_impronta(db_session):
+    _tolta_di_notte(db_session)
+    _auto(db_session, "altro-codice", rif="R2", visto=_giorni(1))
+    _auto(db_session, "altri-km", rif="R1", km=80001, visto=_giorni(1))
+    _auto(db_session, "altro-dealer", rif="R1", dealer=2, visto=_giorni(1))
+    db_session.commit()
+
+    assert fill_republished_as_nightly(db_session) == 0
+
+
+def test_il_successore_notturno_compare_dopo_l_annuncio_tolto(db_session):
+    _tolta_di_notte(db_session)
+    _auto(db_session, "piu-vecchio", rif="R1", visto=_giorni(-50))
+    db_session.commit()
+
+    assert fill_republished_as_nightly(db_session) == 0
+
+
+def test_il_dry_run_notturno_non_scrive(db_session):
+    _tolta_di_notte(db_session)
+    _auto(db_session, "prima", rif="R1", visto=_giorni(1))
+    db_session.commit()
+
+    assert fill_republished_as_nightly(db_session, dry_run=True) == 1
+    assert db_session.get(Listing, "tolta").republished_as is None
