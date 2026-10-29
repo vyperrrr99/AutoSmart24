@@ -218,3 +218,13 @@ def test_sold_together_on_one_account_is_not_this_rule(db_session):
     db_session.commit()
 
     assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_sold_together_without_a_colour_still_counts_once(db_session):
+    """User decision 29/10/2026: a missing colour does not keep two listings
+    apart when the mileage says they are one car."""
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25), color=None)
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 1

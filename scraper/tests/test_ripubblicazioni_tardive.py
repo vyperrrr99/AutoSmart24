@@ -176,13 +176,24 @@ def test_un_colore_diverso_e_un_altra_auto(db_session):
     assert reclassify_late_republications(db_session, now=ORA) == 0
 
 
-def test_senza_colore_sull_annuncio_nuovo_si_aspetta(db_session):
-    # Il colore arriva dal dettaglio, letto entro un giorno: la regola ha 30
-    # giorni di tempo e non decide su un'auto di cui non sa il colore.
-    _venduta(db_session)
-    _auto(db_session, "nuova", colore=None, visto=_giorni(3))
+# Decisione dell'utente del 29/10/2026: senza colore la stessa auto si
+# riconosce dai km, entro l'1%; il colore serve per arrivare al 2%.
+
+
+def test_senza_colore_bastano_i_km_entro_l_uno_per_cento(db_session):
+    _venduta(db_session, km=80000)
+    _auto(db_session, "nuova", km=80800, colore=None, visto=_giorni(3))
     db_session.commit()
-    assert reclassify_late_republications(db_session, now=ORA) == 0
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_senza_colore_i_km_oltre_l_uno_per_cento_sono_un_altra_auto(db_session):
+    _venduta(db_session, km=80000)
+    _auto(db_session, "nuova", km=81200, colore=None, visto=_giorni(3))
+    _auto(db_session, "con-colore", km=81200, visto=_giorni(3))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+    assert db_session.get(Listing, "v").republished_as == "con-colore"
 
 
 def test_lo_stesso_codice_di_magazzino_conferma(db_session):
@@ -216,11 +227,11 @@ def test_un_codice_uguale_all_id_dell_annuncio_non_e_un_codice_di_magazzino(db_s
     assert reclassify_late_republications(db_session, now=ORA) == 1
 
 
-def test_due_annunci_senza_colore_non_si_confermano_a_vicenda(db_session):
+def test_due_annunci_senza_colore_si_riconoscono_dai_km(db_session):
     _venduta(db_session, colore=None)
     _auto(db_session, "nuova", colore=None, visto=_giorni(3))
     db_session.commit()
-    assert reclassify_late_republications(db_session, now=ORA) == 0
+    assert reclassify_late_republications(db_session, now=ORA) == 1
 
 
 # --- republished_as: quale annuncio continua la catena (richiesta BI 12/10) ----

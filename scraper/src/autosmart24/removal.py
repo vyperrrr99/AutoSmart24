@@ -307,6 +307,13 @@ FINESTRA_RIPUBBLICAZIONE_GIORNI = 60
 RICONTROLLO_GIORNI = 183
 ANTICIPO_RIPUBBLICAZIONE_GIORNI = 2
 TOLLERANZA_KM_RIPUBBLICAZIONE = 0.02
+# Decisione dell'utente del 29/10/2026: senza colore su uno dei due annunci la
+# stessa auto si riconosce dai km, entro l'1%. Misurata quel giorno: 3.599
+# vendite in piu' a km identici (controprova 5), 3.890 entro l'1% (controprova
+# ~105). Il colore manca sul 9% degli annunci dei concessionari e sul 57% dei
+# privati. Sotto i 1.000 km non raccogliamo auto, quindi il caso delle auto a
+# km zero, tutte uguali, non si pone.
+TOLLERANZA_KM_SENZA_COLORE = 0.01
 
 # Dentro una rete registrata (config/reti-venditori.yaml) gli account sono un
 # venditore solo: Autohero sposta la stessa auto da un account all'altro nello
@@ -378,15 +385,12 @@ def _trova_successori(
             Listing.dealer_id.in_(dealer_ids),
             or_(Listing.first_seen_at >= dal, Listing.last_seen_at >= dal),
             Listing.mileage_km.is_not(None),
-            # Il colore viene dal dettaglio: finche' manca, l'annuncio nuovo
-            # non puo' fare da prova. Le notti successive lo ritrovano.
-            Listing.body_color.is_not(None),
         )
     ):
-        chiave = (venditore(r.dealer_id), r.brand, r.model, r.first_registration, r.fuel, r.body_color)
+        chiave = (venditore(r.dealer_id), r.brand, r.model, r.first_registration, r.fuel)
         per_chiave[chiave].append((
             r.id, r.dealer_id, r.mileage_km, r.first_seen_at, r.last_seen_at,
-            _codice_magazzino(r.cross_reference_id, r.id), r.duplicate_of,
+            _codice_magazzino(r.cross_reference_id, r.id), r.duplicate_of, r.body_color,
         ))
     # Il successore e' il primo comparso: l'anello seguente della catena.
     for candidati in per_chiave.values():
@@ -394,14 +398,21 @@ def _trova_successori(
 
     successori: dict[str, tuple[str, str]] = {}
     for v in vendite:
-        chiave = (venditore(v.dealer_id), v.brand, v.model, v.first_registration, v.fuel, v.body_color)
-        tolleranza = v.mileage_km * TOLLERANZA_KM_RIPUBBLICAZIONE
+        chiave = (venditore(v.dealer_id), v.brand, v.model, v.first_registration, v.fuel)
         codice = _codice_magazzino(v.cross_reference_id, v.id)
-        for rid, dealer_id, km, visto, ultimo, codice_nuovo, copia_di in per_chiave.get(chiave, ()):
+        for rid, dealer_id, km, visto, ultimo, codice_nuovo, copia_di, colore in per_chiave.get(chiave, ()):
             # Una copia della vendita stessa non la continua: e' sparita con
             # lei (collapse_twins_sold_together), e prenderla per successore
             # toglierebbe anche l'unica vendita rimasta.
-            if rid == v.id or copia_di == v.id or abs(km - v.mileage_km) > tolleranza:
+            if rid == v.id or copia_di == v.id:
+                continue
+            if v.body_color and colore:
+                if colore != v.body_color:
+                    continue
+                tolleranza = TOLLERANZA_KM_RIPUBBLICAZIONE
+            else:
+                tolleranza = TOLLERANZA_KM_SENZA_COLORE
+            if abs(km - v.mileage_km) > v.mileage_km * tolleranza:
                 continue
             stesso_account = dealer_id == v.dealer_id
             # Due codici di magazzino diversi: il concessionario stesso le
@@ -452,7 +463,6 @@ def reclassify_late_republications(
             Listing.dealer_id.is_not(None),
             Listing.duplicate_of.is_(None),
             Listing.mileage_km.is_not(None),
-            Listing.body_color.is_not(None),
         )
     ).all()
     successori = _trova_successori(session, vendite, reti)
@@ -478,7 +488,6 @@ def fill_republished_as(session: Session, dry_run: bool = False) -> int:
             Listing.republished_as.is_(None),
             Listing.dealer_id.is_not(None),
             Listing.mileage_km.is_not(None),
-            Listing.body_color.is_not(None),
         )
     ).all()
     successori = _trova_successori(session, vendite)

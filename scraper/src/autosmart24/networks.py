@@ -157,15 +157,16 @@ def collapse_twins_sold_together(session: Session, networks: SellerNetworks, sin
             Listing.duplicate_of.is_(None),
             Listing.dealer_id.in_(known),
             Listing.mileage_km > 0,
-            Listing.body_color.is_not(None),
         )
     ).scalars().all()
 
+    # A missing colour does not keep them apart (user decision, 29/10/2026):
+    # the identical mileage already says they are one car.
     groups: dict[tuple, list[Listing]] = defaultdict(list)
     for row in rows:
         groups[(
             networks.group_of(row.dealer_id), row.brand, row.model, row.first_registration,
-            row.fuel, row.body_color, row.mileage_km,
+            row.fuel, row.mileage_km,
         )].append(row)
 
     demoted = 0
@@ -178,6 +179,7 @@ def collapse_twins_sold_together(session: Session, networks: SellerNetworks, sin
             canonical = next((
                 c for c in kept
                 if c.dealer_id != row.dealer_id
+                and (c.body_color is None or row.body_color is None or c.body_color == row.body_color)
                 and c.first_seen_at <= row.last_seen_at and row.first_seen_at <= c.last_seen_at
                 and abs(c.sold_at - row.sold_at) < SOLD_TOGETHER
             ), None)
