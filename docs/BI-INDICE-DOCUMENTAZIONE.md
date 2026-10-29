@@ -25,7 +25,7 @@ Se un documento contraddice questa tabella, ha torto il documento.
 | dotazioni e vernice | copertura degli attivi **100%** |
 | riclassificazione | **a fine giro**, entro 5 minuti (dal 25/09), con file di esito da controllare |
 | prezzo con condizioni | `is_conditional_price` in `listings` e, dal 08/10, in `price_history` — vedi `BI-PREZZO-CONDIZIONATO.md` |
-| orari nel database | **UTC senza fuso**: le 20:00 lette nel DB sono le 22:00 italiane |
+| orari nel database | **UTC senza fuso**: +2 ore per l'ora italiana d'estate, +1 d'inverno (dal 25/10/2026 le 21:00 del DB sono le 22:00 italiane) |
 | ripubblicazioni | `removal_reason = 'republished_late'`: tolta perché lo stesso venditore ha ripubblicato l'auto entro 60 giorni (stessi marca, modello, immatricolazione, alimentazione; con il colore su entrambi uguale e km ±2%, senza colore km entro l'1%; il codice di magazzino conferma o smentisce sullo stesso account). Dal 29/10/2026 gli account di una rete registrata sono un venditore solo |
 | stessa auto su un altro account della rete | dal 29/10/2026. `twin_on_sale` con `republished_as`: un gemello su un altro account era già in vendita e lo è rimasto dopo la sparizione. `duplicate_listing` con `duplicate_of`: due account hanno venduto la stessa auto (km identici) nello stesso giro, e la vendita resta all'annuncio visto per primo. Storico ricalcolato la notte del 29/10 |
 | `republished_as` | dal 16/10/2026: per `republished`, `republished_late` e (dal 29/10) `twin_on_sale` fra account di una rete, l'id dell'annuncio che continua la stessa auto. Il 28/10 riempito anche sui `republished` precedenti alla colonna (11.434 su 11.525); vuoto sugli annunci attivi |
