@@ -175,7 +175,7 @@ reti:
     # con 94 auto in comune, l'85% del magazzino del piu' piccolo.
     id: [12586, 51796686]
 
-# Coppie esaminate e scartate: nomi simili ma nessun magazzino in comune.
+# Reti aggiunte dal rilevatore di agosto (commit 7c839e2): sono reti vere.
   - nome: 'Autoteam - Intergea Nord Est'
     aggiunta_il: '2026-08-05'
     id: [4147, 14222701, 21505050]
@@ -214,4 +214,5 @@ reti:
     aggiunta_il: '2026-08-05'
     id: [34951, 4231923]
 
+# Coppie esaminate e scartate: nomi simili ma nessun magazzino in comune.
 scartate: []
