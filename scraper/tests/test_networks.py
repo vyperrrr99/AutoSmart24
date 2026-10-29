@@ -17,18 +17,19 @@ import datetime as dt
 from autosmart24.db.models import Listing
 from autosmart24.networks import (
     SellerNetworks,
+    collapse_twins_sold_together,
     deduplicate_networks,
 )
 
 
 def _listing(session, listing_id, *, dealer, brand="BMW", model="X1", year=2020,
              fuel="Diesel", drive="4x4", km=63415, price=18999, status="active",
-             seen=None, sold_at=None):
+             seen=None, sold_at=None, color="Blue"):
     now = dt.datetime(2026, 8, 4, 6, 0)
     row = Listing(
         id=listing_id, brand=brand, model=model, fuel=fuel, drive_train=drive,
         first_registration=dt.date(year, 1, 1), mileage_km=km, price=price,
-        url=f"https://x/{listing_id}", dealer_id=dealer,
+        url=f"https://x/{listing_id}", dealer_id=dealer, body_color=color,
         first_seen_at=seen or now, last_seen_at=now, last_checked_at=now,
         status=status, sold_at=sold_at, detail_scraped=True,
     )
@@ -153,3 +154,67 @@ def test_a_registry_entry_can_be_rejected(db_session):
     assert nets.is_rejected(1, 2) is True
     assert nets.is_rejected(2, 1) is True, "order must not matter"
     assert nets.is_rejected(1, 3) is False
+
+
+# --- the same car sold from two accounts in one round (BI report, 28/10/2026)
+
+GONE = dt.datetime(2026, 8, 4, 5, 0)
+SINCE = dt.datetime(2026, 8, 1)
+
+
+def _sold(session, listing_id, *, dealer, seen, sold_at=GONE, **kw):
+    return _listing(session, listing_id, dealer=dealer, seen=seen, status="sold", sold_at=sold_at, **kw)
+
+
+def test_two_accounts_selling_one_car_in_one_round_make_one_sale(db_session):
+    """Before deduplication started (05/08) nothing linked them, and a pair
+    that never sat in a nightly pass together still is not linked."""
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25), price=18499,
+          sold_at=GONE + dt.timedelta(hours=3))
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 1
+    first, second = db_session.get(Listing, "first"), db_session.get(Listing, "second")
+    assert first.status == "sold", "the oldest sighting keeps the sale"
+    assert second.status == "removed"
+    assert second.removal_reason == "duplicate_listing"
+    assert second.sold_at is None
+    assert second.duplicate_of == "first"
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_twins_sold_on_different_days_are_two_sales(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25),
+          sold_at=GONE + dt.timedelta(hours=13))
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_twins_never_on_sale_together_are_not_merged(db_session):
+    first = _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 1))
+    first.last_seen_at = dt.datetime(2026, 7, 10)
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25))
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_sold_together_needs_the_same_car(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
+    _sold(db_session, "km", dealer=2, seen=dt.datetime(2026, 7, 25), km=63416)
+    _sold(db_session, "colour", dealer=3, seen=dt.datetime(2026, 7, 25), color="Red")
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_sold_together_on_one_account_is_not_this_rule(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
+    _sold(db_session, "second", dealer=1, seen=dt.datetime(2026, 7, 25))
+    _sold(db_session, "outside", dealer=9, seen=dt.datetime(2026, 7, 25))
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0

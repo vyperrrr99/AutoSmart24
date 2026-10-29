@@ -22,10 +22,10 @@ sys.path.insert(0, "/app/src")
 
 from autosmart24.db.models import ScrapeEvent, ScrapeRun, TrackedBrand  # noqa: E402
 from autosmart24.networks import (  # noqa: E402
-    SellerNetworks, collapse_duplicate_sales, deduplicate_networks,
+    SellerNetworks, collapse_duplicate_sales, collapse_twins_sold_together, deduplicate_networks,
 )
 from autosmart24.removal import (  # noqa: E402
-    reclassify_late_republications, reclassify_removals, resolve_quarantine,
+    RICONTROLLO_GIORNI, reclassify_late_republications, reclassify_removals, resolve_quarantine,
 )
 
 
@@ -74,6 +74,10 @@ def main() -> int:
         nets = SellerNetworks.load()
         marked = deduplicate_networks(session, nets)
         collapsed = collapse_duplicate_sales(session, since=since)
+        # Prima della regola delle ripubblicazioni, che di una copia venduta
+        # insieme non fa un successore. Sugli ultimi 6 mesi come quella.
+        collapsed += collapse_twins_sold_together(
+            session, nets, since=dt.datetime.utcnow() - dt.timedelta(days=RICONTROLLO_GIORNI))
         changed = reclassify_removals(session, since=since)
         # Le ripubblicazioni arrivate dopo la notte della vendita, che
         # reclassify_removals non vede: ogni vendita resta osservata 60 giorni,
@@ -81,6 +85,7 @@ def main() -> int:
         tardive = reclassify_late_republications(
             session, now=dt.datetime.utcnow(),
             since=dt.datetime.fromisoformat(args.ripubblicazioni_dal) if args.ripubblicazioni_dal else None,
+            reti=nets,
         )
         if tardive:
             changed["republished_late"] += tardive

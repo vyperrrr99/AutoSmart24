@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 
 from autosmart24.db.models import Listing
+from autosmart24.networks import SellerNetworks
 from autosmart24.removal import (
     RemovalReason, fill_republished_as, fill_republished_as_nightly, reclassify_late_republications,
 )
@@ -308,3 +309,98 @@ def test_il_dry_run_notturno_non_scrive(db_session):
 
     assert fill_republished_as_nightly(db_session, dry_run=True) == 1
     assert db_session.get(Listing, "tolta").republished_as is None
+
+
+# --- la stessa auto su un altro account della stessa rete (richiesta BI 28/10)
+
+RETE = SellerNetworks(networks=[[1, 2]])
+
+
+def _ultimo_avvistamento(session, listing_id, quando):
+    session.flush()
+    session.get(Listing, listing_id).last_seen_at = quando
+
+
+def test_la_ripubblicazione_su_un_altro_account_della_rete_toglie_la_vendita(db_session):
+    # Autohero da' un codice di magazzino per account: fra account diversi due
+    # codici diversi non dicono niente.
+    _venduta(db_session, rif="A-1")
+    _auto(db_session, "altro-account", dealer=2, rif="B-9", visto=_giorni(0))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0, "senza registro, due venditori"
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+    v = db_session.get(Listing, "v")
+    assert v.removal_reason == RemovalReason.REPUBLISHED_LATE
+    assert v.republished_as == "altro-account"
+
+
+def test_un_venditore_fuori_dalla_rete_resta_un_altro_venditore(db_session):
+    _venduta(db_session)
+    _auto(db_session, "estraneo", dealer=3, visto=_giorni(0))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
+
+
+def test_un_gemello_ancora_in_vendita_su_un_altro_account_toglie_la_vendita(db_session):
+    _venduta(db_session, visto=_giorni(-30))
+    _auto(db_session, "gemello", dealer=2, visto=_giorni(-20))
+    _ultimo_avvistamento(db_session, "gemello", _giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+    v = db_session.get(Listing, "v")
+    assert v.removal_reason == RemovalReason.TWIN_ON_SALE
+    assert v.republished_as == "gemello"
+
+
+def test_un_gemello_sparito_nello_stesso_giro_non_e_ancora_in_vendita(db_session):
+    # Gli account si leggono a minuti di distanza: rivisto un'ora dopo vuol
+    # dire sparito insieme, non sopravvissuto.
+    _venduta(db_session, visto=_giorni(-30))
+    _auto(db_session, "gemello", dealer=2, visto=_giorni(-20))
+    _ultimo_avvistamento(db_session, "gemello", _giorni(0) + dt.timedelta(hours=1))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
+
+
+def test_il_gemello_gia_in_vendita_vale_solo_fra_account_diversi(db_session):
+    # Sullo stesso concessionario due auto uguali in vendita insieme sono la
+    # regola notturna (twin_on_sale a km esatti), non questa.
+    _venduta(db_session, visto=_giorni(-30))
+    _auto(db_session, "gemello", dealer=1, visto=_giorni(-20))
+    _ultimo_avvistamento(db_session, "gemello", _giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
+
+
+def test_due_account_che_vendono_la_stessa_auto_fanno_una_vendita(db_session):
+    # Il caso dello Stelvio del 26/10: comparso su due account a un minuto di
+    # distanza, sparito da entrambi il giorno dopo.
+    _venduta(db_session, visto=_giorni(-1))
+    _auto(db_session, "w", dealer=2, status="sold", sold_at=VENDUTA_IL, visto=_giorni(-1) + dt.timedelta(minutes=1))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+    assert db_session.get(Listing, "v").status == "removed"
+    assert db_session.get(Listing, "w").status == "sold"
+
+
+def test_due_copie_vendute_insieme_restano_una_vendita_con_tutte_e_due_le_regole(db_session):
+    # L'ordine della notte: prima le copie vendute insieme, poi le
+    # ripubblicazioni. La copia non deve fare da successore all'originale.
+    from autosmart24.networks import collapse_twins_sold_together
+
+    _venduta(db_session, visto=_giorni(-1))
+    _auto(db_session, "w", dealer=2, status="sold", sold_at=VENDUTA_IL, visto=_giorni(-1) + dt.timedelta(minutes=1))
+    _ultimo_avvistamento(db_session, "w", _giorni(-1) + dt.timedelta(hours=20))
+    _ultimo_avvistamento(db_session, "v", _giorni(-1) + dt.timedelta(hours=20))
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, RETE, since=_giorni(-10)) == 1
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
+    vendute = [r.id for r in db_session.query(Listing).filter_by(status="sold")]
+    assert vendute == ["v"]

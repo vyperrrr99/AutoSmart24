@@ -130,6 +130,69 @@ def deduplicate_networks(session: Session, networks: SellerNetworks) -> int:
     return marked
 
 
+# Two copies are "sold together" when both disappear within one round.
+SOLD_TOGETHER = dt.timedelta(hours=12)
+
+
+def collapse_twins_sold_together(session: Session, networks: SellerNetworks, since: dt.datetime) -> int:
+    """When two accounts of a network sell one car in the same round, keep one
+    sale. Returns the number of copies demoted.
+
+    deduplicate_networks only links copies that sit in a nightly pass
+    together, and before 05/08/2026 it did not run at all. Measured on
+    28/10/2026: 8,620 pairs of identical cars on two accounts of one network,
+    on sale at the same time and both counted as sold -- 7,196 of them in July
+    and August. Price is not compared, unlike the nightly pass: two copies
+    whose prices drifted apart are still one car once they vanish together.
+    The oldest sighting keeps the sale, as the canonical does.
+    """
+    if not networks.networks:
+        return 0
+    known = [d for group in networks.networks for d in group]
+    rows = session.execute(
+        select(Listing).where(
+            Listing.status == "sold",
+            Listing.sold_at.is_not(None),
+            Listing.sold_at >= since,
+            Listing.duplicate_of.is_(None),
+            Listing.dealer_id.in_(known),
+            Listing.mileage_km > 0,
+            Listing.body_color.is_not(None),
+        )
+    ).scalars().all()
+
+    groups: dict[tuple, list[Listing]] = defaultdict(list)
+    for row in rows:
+        groups[(
+            networks.group_of(row.dealer_id), row.brand, row.model, row.first_registration,
+            row.fuel, row.body_color, row.mileage_km,
+        )].append(row)
+
+    demoted = 0
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        members.sort(key=lambda r: (r.first_seen_at, r.id))
+        kept: list[Listing] = []
+        for row in members:
+            canonical = next((
+                c for c in kept
+                if c.dealer_id != row.dealer_id
+                and c.first_seen_at <= row.last_seen_at and row.first_seen_at <= c.last_seen_at
+                and abs(c.sold_at - row.sold_at) < SOLD_TOGETHER
+            ), None)
+            if canonical is None:
+                kept.append(row)
+                continue
+            row.duplicate_of = canonical.id
+            row.status = "removed"
+            row.removal_reason = "duplicate_listing"
+            row.sold_at = None
+            demoted += 1
+    session.flush()
+    return demoted
+
+
 def resolve_canonical(session: Session, listing_id: str, points_to: str | None) -> str | None:
     """Where a listing coming back on sale should point.
 

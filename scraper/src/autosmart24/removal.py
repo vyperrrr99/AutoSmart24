@@ -27,10 +27,11 @@ from __future__ import annotations
 import datetime as dt
 from collections import Counter, defaultdict
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
+from autosmart24.networks import SellerNetworks
 
 # A dealer must lose BOTH a meaningful number of cars AND most of its stock.
 # Either alone is ordinary: a big dealer can sell eight cars in a good week,
@@ -307,6 +308,21 @@ RICONTROLLO_GIORNI = 183
 ANTICIPO_RIPUBBLICAZIONE_GIORNI = 2
 TOLLERANZA_KM_RIPUBBLICAZIONE = 0.02
 
+# Dentro una rete registrata (config/reti-venditori.yaml) gli account sono un
+# venditore solo: Autohero sposta la stessa auto da un account all'altro nello
+# stesso giro, e la tiene su due account insieme. Segnalato dalla BI il 28/10:
+# misurate quel giorno, 4.758 vendite delle reti avevano un successore su un
+# altro account (controprova ~116) e 1.759 un gemello gia' in vendita altrove
+# che restava online dopo la sparizione (controprova ~70).
+#
+# Fra account diversi il codice di magazzino non dice niente: Autohero ne da'
+# uno per account. Conta solo dentro lo stesso dealer_id.
+#
+# "Ancora in vendita" vuol dire rivisto in un giro successivo: nello stesso
+# giro gli account si leggono a minuti di distanza, e una copia sparita
+# insieme sembrerebbe sopravvissuta.
+ANCORA_IN_VENDITA = dt.timedelta(hours=12)
+
 
 def _codice_magazzino(riferimento: str | None, listing_id: str) -> str | None:
     """Il codice che il concessionario da' all'auto nel suo gestionale. Un
@@ -316,65 +332,87 @@ def _codice_magazzino(riferimento: str | None, listing_id: str) -> str | None:
     return riferimento
 
 
-def _trova_successori(session: Session, vendite) -> dict[str, str]:
-    """Per ogni vendita, il primo annuncio comparso dopo che e' la stessa auto.
+def _trova_successori(
+    session: Session, vendite, reti: SellerNetworks | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Per ogni vendita, l'annuncio che e' la stessa auto e continua a venderla.
 
     `vendite` porta per ciascuna: id, dealer_id, brand, model,
     first_registration, fuel, body_color, cross_reference_id, mileage_km,
     first_seen_at e `quando`, il momento della sparizione. Restituisce
-    {id della vendita: id del successore}. E' l'unico posto in cui vive il
-    criterio: la regola notturna e il riempimento di republished_as lo
+    {id della vendita: (id del successore, motivo)}. E' l'unico posto in cui
+    vive il criterio: la regola notturna e il riempimento di republished_as lo
     condividono.
+
+    Con `reti`, gli account di una stessa rete contano come un venditore solo,
+    e un gemello su un altro account ancora in vendita dopo la sparizione
+    toglie la vendita anche se era comparso prima (TWIN_ON_SALE).
     """
     if not vendite:
         return {}
+    reti = reti or SellerNetworks()
     finestra = dt.timedelta(days=FINESTRA_RIPUBBLICAZIONE_GIORNI)
     anticipo = dt.timedelta(days=ANTICIPO_RIPUBBLICAZIONE_GIORNI)
 
-    # Il bacino: tutto cio' che quei concessionari hanno pubblicato da poco
+    def venditore(dealer_id: int) -> tuple:
+        rete = reti.group_of(dealer_id)
+        return ("rete", rete) if rete is not None else ("dealer", dealer_id)
+
+    dealer_ids = {v.dealer_id for v in vendite}
+    gruppi = {reti.group_of(d) for d in dealer_ids} - {None}
+    dealer_ids |= {d for g in gruppi for d in reti.networks[g]}
+
+    # Il bacino: tutto cio' che quei venditori hanno avuto in vendita da poco
     # prima della sparizione piu' vecchia, qualunque sia il suo stato oggi --
     # una ripubblicazione poi venduta a sua volta resta la prova che la prima
     # non lo era.
-    dealer_ids = {v.dealer_id for v in vendite}
     dal = min(v.quando for v in vendite) - anticipo
-    per_chiave: dict[tuple, list[tuple[str, int, dt.datetime, str | None]]] = defaultdict(list)
+    per_chiave: dict[tuple, list[tuple]] = defaultdict(list)
     for r in session.execute(
         select(
             Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
             Listing.first_registration, Listing.fuel, Listing.body_color,
             Listing.cross_reference_id, Listing.mileage_km, Listing.first_seen_at,
+            Listing.last_seen_at, Listing.duplicate_of,
         ).where(
             Listing.dealer_id.in_(dealer_ids),
-            Listing.first_seen_at >= dal,
+            or_(Listing.first_seen_at >= dal, Listing.last_seen_at >= dal),
             Listing.mileage_km.is_not(None),
             # Il colore viene dal dettaglio: finche' manca, l'annuncio nuovo
             # non puo' fare da prova. Le notti successive lo ritrovano.
             Listing.body_color.is_not(None),
         )
     ):
-        chiave = (r.dealer_id, r.brand, r.model, r.first_registration, r.fuel, r.body_color)
-        per_chiave[chiave].append(
-            (r.id, r.mileage_km, r.first_seen_at, _codice_magazzino(r.cross_reference_id, r.id)))
+        chiave = (venditore(r.dealer_id), r.brand, r.model, r.first_registration, r.fuel, r.body_color)
+        per_chiave[chiave].append((
+            r.id, r.dealer_id, r.mileage_km, r.first_seen_at, r.last_seen_at,
+            _codice_magazzino(r.cross_reference_id, r.id), r.duplicate_of,
+        ))
     # Il successore e' il primo comparso: l'anello seguente della catena.
     for candidati in per_chiave.values():
-        candidati.sort(key=lambda c: c[2])
+        candidati.sort(key=lambda c: c[3])
 
-    successori: dict[str, str] = {}
+    successori: dict[str, tuple[str, str]] = {}
     for v in vendite:
-        chiave = (v.dealer_id, v.brand, v.model, v.first_registration, v.fuel, v.body_color)
+        chiave = (venditore(v.dealer_id), v.brand, v.model, v.first_registration, v.fuel, v.body_color)
         tolleranza = v.mileage_km * TOLLERANZA_KM_RIPUBBLICAZIONE
         codice = _codice_magazzino(v.cross_reference_id, v.id)
-        for rid, km, visto, codice_nuovo in per_chiave.get(chiave, ()):
-            if (
-                rid != v.id
-                and visto > v.first_seen_at
-                and v.quando - anticipo < visto <= v.quando + finestra
-                and abs(km - v.mileage_km) <= tolleranza
-                # Due codici di magazzino diversi: il concessionario stesso le
-                # tiene come due auto distinte.
-                and not (codice and codice_nuovo and codice != codice_nuovo)
-            ):
-                successori[v.id] = rid
+        for rid, dealer_id, km, visto, ultimo, codice_nuovo, copia_di in per_chiave.get(chiave, ()):
+            # Una copia della vendita stessa non la continua: e' sparita con
+            # lei (collapse_twins_sold_together), e prenderla per successore
+            # toglierebbe anche l'unica vendita rimasta.
+            if rid == v.id or copia_di == v.id or abs(km - v.mileage_km) > tolleranza:
+                continue
+            stesso_account = dealer_id == v.dealer_id
+            # Due codici di magazzino diversi: il concessionario stesso le
+            # tiene come due auto distinte.
+            if stesso_account and codice and codice_nuovo and codice != codice_nuovo:
+                continue
+            if visto > v.first_seen_at and v.quando - anticipo < visto <= v.quando + finestra:
+                successori[v.id] = (rid, RemovalReason.REPUBLISHED_LATE)
+                break
+            if not stesso_account and visto <= v.quando - anticipo and ultimo > v.quando + ANCORA_IN_VENDITA:
+                successori[v.id] = (rid, RemovalReason.TWIN_ON_SALE)
                 break
     return successori
 
@@ -388,7 +426,7 @@ _COLONNE_VENDITA = (
 
 def reclassify_late_republications(
     session: Session, now: dt.datetime, since: dt.datetime | None = None,
-    dry_run: bool = False,
+    dry_run: bool = False, reti: SellerNetworks | None = None,
 ) -> int:
     """Toglie dalle vendite quelle che il concessionario ha ripubblicato dopo.
 
@@ -399,8 +437,10 @@ def reclassify_late_republications(
 
     `since` (default: now - RICONTROLLO_GIORNI) delimita le vendite da
     guardare: la notte gli ultimi 6 mesi, il recupero dello storico una data
-    piu' lontana. Restituisce quante vendite ha tolto; per
-    ognuna scrive in republished_as l'annuncio che la continua.
+    piu' lontana. Con `reti` la stessa auto su un altro account della rete
+    vale come sullo stesso concessionario -- vedi ANCORA_IN_VENDITA.
+    Restituisce quante vendite ha tolto; per ognuna scrive in republished_as
+    l'annuncio che la continua.
     """
     if since is None:
         since = now - dt.timedelta(days=RICONTROLLO_GIORNI)
@@ -415,13 +455,13 @@ def reclassify_late_republications(
             Listing.body_color.is_not(None),
         )
     ).all()
-    successori = _trova_successori(session, vendite)
+    successori = _trova_successori(session, vendite, reti)
     if dry_run or not successori:
         return len(successori)
     session.execute(update(Listing), [
         {"id": vid, "status": "removed", "sold_at": None,
-         "removal_reason": RemovalReason.REPUBLISHED_LATE, "republished_as": sid}
-        for vid, sid in successori.items()
+         "removal_reason": motivo, "republished_as": sid}
+        for vid, (sid, motivo) in successori.items()
     ])
     session.flush()
     return len(successori)
@@ -445,7 +485,7 @@ def fill_republished_as(session: Session, dry_run: bool = False) -> int:
     if dry_run or not successori:
         return len(successori)
     session.execute(update(Listing), [
-        {"id": vid, "republished_as": sid} for vid, sid in successori.items()
+        {"id": vid, "republished_as": sid} for vid, (sid, _) in successori.items()
     ])
     session.flush()
     return len(successori)
