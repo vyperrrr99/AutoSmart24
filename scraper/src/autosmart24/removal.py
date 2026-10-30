@@ -31,6 +31,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
+from autosmart24.identita import stessa_meccanica
 from autosmart24.networks import SellerNetworks
 
 # A dealer must lose BOTH a meaningful number of cars AND most of its stock.
@@ -322,8 +323,11 @@ TOLLERANZA_KM_SENZA_COLORE = 0.01
 # altro account (controprova ~116) e 1.759 un gemello gia' in vendita altrove
 # che restava online dopo la sparizione (controprova ~70).
 #
-# Fra account diversi il codice di magazzino non dice niente: Autohero ne da'
-# uno per account. Conta solo dentro lo stesso dealer_id.
+# Il codice di magazzino conta anche fra account diversi, tranne nelle reti che
+# ne danno uno per account come Autohero (SellerNetworks.codice_confrontabile).
+# Fino al 30/10 contava solo sullo stesso dealer_id: Sva, Secondlife e quasi
+# tutte le altre reti usano lo stesso codice su ogni account, e ignorarlo ha
+# tolto vendite vere.
 #
 # "Ancora in vendita" vuol dire rivisto in un giro successivo: nello stesso
 # giro gli account si leggono a minuti di distanza, e una copia sparita
@@ -346,7 +350,7 @@ def _trova_successori(
 
     `vendite` porta per ciascuna: id, dealer_id, brand, model,
     first_registration, fuel, body_color, cross_reference_id, mileage_km,
-    first_seen_at e `quando`, il momento della sparizione. Restituisce
+    power_cv, transmission, first_seen_at e `quando`, il momento della sparizione. Restituisce
     {id della vendita: (id del successore, motivo)}. E' l'unico posto in cui
     vive il criterio: la regola notturna e il riempimento di republished_as lo
     condividono.
@@ -380,7 +384,7 @@ def _trova_successori(
             Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
             Listing.first_registration, Listing.fuel, Listing.body_color,
             Listing.cross_reference_id, Listing.mileage_km, Listing.first_seen_at,
-            Listing.last_seen_at, Listing.duplicate_of,
+            Listing.last_seen_at, Listing.duplicate_of, Listing.power_cv, Listing.transmission,
         ).where(
             Listing.dealer_id.in_(dealer_ids),
             or_(Listing.first_seen_at >= dal, Listing.last_seen_at >= dal),
@@ -391,6 +395,7 @@ def _trova_successori(
         per_chiave[chiave].append((
             r.id, r.dealer_id, r.mileage_km, r.first_seen_at, r.last_seen_at,
             _codice_magazzino(r.cross_reference_id, r.id), r.duplicate_of, r.body_color,
+            r.power_cv, r.transmission,
         ))
     # Il successore e' il primo comparso: l'anello seguente della catena.
     for candidati in per_chiave.values():
@@ -400,7 +405,8 @@ def _trova_successori(
     for v in vendite:
         chiave = (venditore(v.dealer_id), v.brand, v.model, v.first_registration, v.fuel)
         codice = _codice_magazzino(v.cross_reference_id, v.id)
-        for rid, dealer_id, km, visto, ultimo, codice_nuovo, copia_di, colore in per_chiave.get(chiave, ()):
+        for (rid, dealer_id, km, visto, ultimo, codice_nuovo, copia_di, colore,
+             cv, cambio) in per_chiave.get(chiave, ()):
             # Una copia della vendita stessa non la continua: e' sparita con
             # lei (collapse_twins_sold_together), e prenderla per successore
             # toglierebbe anche l'unica vendita rimasta.
@@ -414,10 +420,13 @@ def _trova_successori(
                 tolleranza = TOLLERANZA_KM_SENZA_COLORE
             if abs(km - v.mileage_km) > v.mileage_km * tolleranza:
                 continue
+            if not stessa_meccanica(v.fuel, v.power_cv, v.transmission, cv, cambio):
+                continue
             stesso_account = dealer_id == v.dealer_id
             # Due codici di magazzino diversi: il concessionario stesso le
             # tiene come due auto distinte.
-            if stesso_account and codice and codice_nuovo and codice != codice_nuovo:
+            if (codice and codice_nuovo and codice != codice_nuovo
+                    and reti.codice_confrontabile(v.dealer_id, dealer_id)):
                 continue
             if visto > v.first_seen_at and v.quando - anticipo < visto <= v.quando + finestra:
                 successori[v.id] = (rid, RemovalReason.REPUBLISHED_LATE)
@@ -432,6 +441,7 @@ _COLONNE_VENDITA = (
     Listing.id, Listing.dealer_id, Listing.brand, Listing.model,
     Listing.first_registration, Listing.fuel, Listing.body_color,
     Listing.cross_reference_id, Listing.mileage_km, Listing.first_seen_at,
+    Listing.power_cv, Listing.transmission,
 )
 
 

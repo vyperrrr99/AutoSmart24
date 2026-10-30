@@ -19,17 +19,19 @@ from autosmart24.networks import (
     SellerNetworks,
     collapse_twins_sold_together,
     deduplicate_networks,
+    misura_codici,
 )
 
 
 def _listing(session, listing_id, *, dealer, brand="BMW", model="X1", year=2020,
              fuel="Diesel", drive="4x4", km=63415, price=18999, status="active",
-             seen=None, sold_at=None, color="Blue"):
+             seen=None, sold_at=None, color="Blue", cv=None, gearbox=None, rif=None):
     now = dt.datetime(2026, 8, 4, 6, 0)
     row = Listing(
         id=listing_id, brand=brand, model=model, fuel=fuel, drive_train=drive,
         first_registration=dt.date(year, 1, 1), mileage_km=km, price=price,
         url=f"https://x/{listing_id}", dealer_id=dealer, body_color=color,
+        power_cv=cv, transmission=gearbox, cross_reference_id=rif,
         first_seen_at=seen or now, last_seen_at=now, last_checked_at=now,
         status=status, sold_at=sold_at, detail_scraped=True,
     )
@@ -184,13 +186,81 @@ def test_two_accounts_selling_one_car_in_one_round_make_one_sale(db_session):
     assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
 
 
-def test_twins_sold_on_different_days_are_two_sales(db_session):
+def test_a_second_account_may_take_its_copy_down_a_day_later(db_session):
+    """User, 30/10/2026: another account of the network can drop its copy a
+    day or two after the first."""
     _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
     _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25),
-          sold_at=GONE + dt.timedelta(hours=13))
+          sold_at=GONE + dt.timedelta(hours=47))
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 1
+
+
+def test_twins_sold_more_than_two_days_apart_are_two_sales(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20))
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25),
+          sold_at=GONE + dt.timedelta(hours=49))
     db_session.commit()
 
     assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_sold_together_needs_the_same_engine_and_gearbox(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20), cv=150, gearbox="Automatico")
+    _sold(db_session, "power", dealer=2, seen=dt.datetime(2026, 7, 25), cv=116, gearbox="Automatico")
+    _sold(db_session, "gearbox", dealer=3, seen=dt.datetime(2026, 7, 25), cv=150, gearbox="Manuale")
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_sold_together_with_two_stock_codes_are_two_cars(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20), rif="1000489590")
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25), rif="1000855906")
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+    per_account = SellerNetworks(networks=[[1, 2, 3]], codici_per_account={0})
+    assert collapse_twins_sold_together(db_session, per_account, since=SINCE) == 1
+
+
+def _copy_pair(session, n, *, net_dealers=(1, 2), same_code=True):
+    a, b = net_dealers
+    _listing(session, f"orig{n}", dealer=a, km=50000 + n, rif=f"C{n}")
+    copy = _listing(session, f"copy{n}", dealer=b, km=50000 + n, rif=f"C{n}" if same_code else f"D{n}")
+    copy.duplicate_of = f"orig{n}"
+
+
+def test_a_network_sharing_stock_codes_is_measured_as_such(db_session):
+    nets = SellerNetworks(networks=[[1, 2, 3]])
+    for n in range(5):
+        _copy_pair(db_session, n)
+    db_session.commit()
+
+    assert misura_codici(db_session, nets) == set()
+    assert nets.codice_confrontabile(1, 2)
+
+
+def test_a_network_with_one_code_per_account_is_measured_as_such(db_session):
+    nets = SellerNetworks(networks=[[1, 2, 3]])
+    for n in range(5):
+        _copy_pair(db_session, n, same_code=False)
+    db_session.commit()
+
+    assert misura_codici(db_session, nets) == {0}
+    assert not nets.codice_confrontabile(1, 2)
+    assert nets.codice_confrontabile(1, 1), "on one account the code always counts"
+
+
+def test_too_few_copies_leave_the_code_in_force(db_session):
+    nets = SellerNetworks(networks=[[1, 2, 3]])
+    for n in range(4):
+        _copy_pair(db_session, n, same_code=False)
+    db_session.commit()
+
+    assert misura_codici(db_session, nets) == set()
+    assert nets.codice_confrontabile(1, 2)
 
 
 def test_twins_never_on_sale_together_are_not_merged(db_session):

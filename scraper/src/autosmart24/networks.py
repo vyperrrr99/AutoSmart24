@@ -28,6 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
+from autosmart24.identita import stessa_meccanica
 
 DEFAULT_REGISTRY = Path("/app/config/reti-venditori.yaml")
 
@@ -36,6 +37,10 @@ DEFAULT_REGISTRY = Path("/app/config/reti-venditori.yaml")
 class SellerNetworks:
     networks: list[list[int]] = field(default_factory=list)
     rejected: list[tuple[int, int]] = field(default_factory=list)
+    # Le reti (per posizione in `networks`) che danno a ogni account un codice
+    # di magazzino suo, come Autohero. Le altre usano lo stesso codice su tutti
+    # gli account -- vedi misura_codici.
+    codici_per_account: set[int] = field(default_factory=set)
     _index: dict[int, int] = field(init=False, default_factory=dict)
     _rejected: set[tuple[int, int]] = field(init=False, default_factory=set)
 
@@ -67,6 +72,66 @@ class SellerNetworks:
 
     def is_rejected(self, a: int, b: int) -> bool:
         return (int(a), int(b)) in self._rejected
+
+    def codice_confrontabile(self, a: int | None, b: int | None) -> bool:
+        """Se due codici di magazzino diversi su questi due account vogliono
+        dire due auto diverse."""
+        if a == b:
+            return True
+        rete = self.group_of(a)
+        return rete is not None and rete == self.group_of(b) and rete not in self.codici_per_account
+
+
+# Sotto queste copie misurate una rete resta fra quelle che condividono il
+# codice: nel dubbio il codice diverso tiene distinte due auto, cioe' lascia la
+# vendita.
+MIN_COPIE_PER_MISURA = 5
+
+
+def misura_codici(session: Session, networks: SellerNetworks) -> set[int]:
+    """Trova le reti che danno un codice di magazzino per account; le scrive in
+    networks.codici_per_account e le restituisce.
+
+    Misurato il 30/10/2026 sulle copie che deduplicate_networks collega (stessi
+    km e stesso prezzo su due account): Autohero non ha un codice uguale su
+    10.358 copie, Sva, Secondlife, brumbrum e quasi tutte le altre reti lo hanno
+    uguale nel 95-100% dei casi. Per queste un codice diverso e' un'auto
+    diversa anche fra account diversi; averlo ignorato ha tolto vendite vere.
+    Si misura ogni notte invece di scriverlo nel registro, perche' una rete
+    nuova arriva ogni mese.
+    """
+    if not networks.networks:
+        return set()
+    known = [d for group in networks.networks for d in group]
+    copia = Listing.__table__.alias("copia")
+    originale = Listing.__table__.alias("originale")
+    righe = session.execute(
+        select(copia.c.id, copia.c.dealer_id, copia.c.cross_reference_id,
+               originale.c.id, originale.c.cross_reference_id)
+        .join(originale, originale.c.id == copia.c.duplicate_of)
+        .where(
+            copia.c.status == "active",
+            copia.c.dealer_id.in_(known),
+            copia.c.dealer_id != originale.c.dealer_id,
+            copia.c.cross_reference_id.is_not(None),
+            originale.c.cross_reference_id.is_not(None),
+        )
+    ).all()
+    uguali: dict[int, int] = defaultdict(int)
+    totali: dict[int, int] = defaultdict(int)
+    for id_copia, dealer_id, codice, id_originale, codice_originale in righe:
+        # Un riferimento uguale all'id dell'annuncio non e' un codice.
+        if codice == id_copia or codice_originale == id_originale:
+            continue
+        rete = networks.group_of(dealer_id)
+        totali[rete] += 1
+        uguali[rete] += codice == codice_originale
+    per_account = {
+        rete for rete, n in totali.items()
+        if n >= MIN_COPIE_PER_MISURA and uguali[rete] < n / 2
+    }
+    networks.codici_per_account = per_account
+    return per_account
 
 
 def _fingerprint(row: Listing) -> tuple:
@@ -130,8 +195,15 @@ def deduplicate_networks(session: Session, networks: SellerNetworks) -> int:
     return marked
 
 
-# Two copies are "sold together" when both disappear within one round.
-SOLD_TOGETHER = dt.timedelta(hours=12)
+# Two copies are "sold together" when both disappear within two days. Twelve
+# hours until 30/10/2026: the user pointed out that a second account of the
+# network may take its copy down a day or two after the first.
+SOLD_TOGETHER = dt.timedelta(hours=48)
+
+
+def _codice(row: Listing) -> str | None:
+    rif = row.cross_reference_id
+    return rif if rif and rif != row.id else None
 
 
 def collapse_twins_sold_together(session: Session, networks: SellerNetworks, since: dt.datetime) -> int:
@@ -182,6 +254,11 @@ def collapse_twins_sold_together(session: Session, networks: SellerNetworks, sin
                 and (c.body_color is None or row.body_color is None or c.body_color == row.body_color)
                 and c.first_seen_at <= row.last_seen_at and row.first_seen_at <= c.last_seen_at
                 and abs(c.sold_at - row.sold_at) < SOLD_TOGETHER
+                and stessa_meccanica(row.fuel, c.power_cv, c.transmission, row.power_cv, row.transmission)
+                and not (
+                    _codice(c) and _codice(row) and _codice(c) != _codice(row)
+                    and networks.codice_confrontabile(c.dealer_id, row.dealer_id)
+                )
             ), None)
             if canonical is None:
                 kept.append(row)

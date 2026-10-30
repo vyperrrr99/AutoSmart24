@@ -30,13 +30,13 @@ ORA = dt.datetime(2026, 10, 10, 12, 0)
 
 def _auto(session, listing_id, *, dealer=1, km=80000, fuel="Benzina", model="Panda",
           year=2019, status="active", sold_at=None, visto=None, duplicate_of=None,
-          colore="Bianco", rif=None):
+          colore="Bianco", rif=None, cv=None, cambio=None):
     visto = visto or VENDUTA_IL - dt.timedelta(days=40)
     session.add(Listing(
         id=listing_id, brand="Fiat", model=model, fuel=fuel,
         first_registration=dt.date(year, 1, 1), mileage_km=km, price=10000,
         url=f"https://x/{listing_id}", dealer_id=dealer, duplicate_of=duplicate_of,
-        body_color=colore, cross_reference_id=rif,
+        body_color=colore, cross_reference_id=rif, power_cv=cv, transmission=cambio,
         first_seen_at=visto, last_seen_at=visto, last_checked_at=visto,
         status=status, sold_at=sold_at, detail_scraped=True,
     ))
@@ -325,6 +325,8 @@ def test_il_dry_run_notturno_non_scrive(db_session):
 # --- la stessa auto su un altro account della stessa rete (richiesta BI 28/10)
 
 RETE = SellerNetworks(networks=[[1, 2]])
+# Come Autohero: un codice di magazzino per account.
+RETE_CODICI_PER_ACCOUNT = SellerNetworks(networks=[[1, 2]], codici_per_account={0})
 
 
 def _ultimo_avvistamento(session, listing_id, quando):
@@ -340,10 +342,74 @@ def test_la_ripubblicazione_su_un_altro_account_della_rete_toglie_la_vendita(db_
     db_session.commit()
 
     assert reclassify_late_republications(db_session, now=ORA) == 0, "senza registro, due venditori"
-    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE_CODICI_PER_ACCOUNT) == 1
     v = db_session.get(Listing, "v")
     assert v.removal_reason == RemovalReason.REPUBLISHED_LATE
     assert v.republished_as == "altro-account"
+
+
+def test_nelle_reti_con_un_codice_solo_due_codici_diversi_sono_due_auto(db_session):
+    # Sva, 30/10/2026: la 115 CV (codice 1090552) venduta ad agosto e la 150 CV
+    # (1092396) ripubblicata sull'altro account. Sva usa lo stesso codice su
+    # tutti e due gli account.
+    _venduta(db_session, rif="1090552")
+    _auto(db_session, "altro-account", dealer=2, rif="1092396", visto=_giorni(0))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
+    _auto(db_session, "stesso-codice", dealer=2, rif="1090552", visto=_giorni(1))
+    db_session.commit()
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+    assert db_session.get(Listing, "v").republished_as == "stesso-codice"
+
+
+def test_una_potenza_diversa_e_un_altra_auto(db_session):
+    _venduta(db_session, fuel="Diesel", cv=116)
+    _auto(db_session, "nuova", fuel="Diesel", cv=150, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_la_potenza_arrotondata_e_la_stessa(db_session):
+    _venduta(db_session, fuel="Diesel", cv=115)
+    _auto(db_session, "nuova", fuel="Diesel", cv=116, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_la_potenza_delle_ibride_non_si_confronta(db_session):
+    # Un account indica la potenza di sistema, l'altro quella del motore termico.
+    _venduta(db_session, fuel="Elettrica/Benzina", cv=462)
+    _auto(db_session, "nuova", fuel="Elettrica/Benzina", cv=340, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_un_cambio_diverso_e_un_altra_auto(db_session):
+    _venduta(db_session, cambio="Manuale")
+    _auto(db_session, "nuova", cambio="Automatico", visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_semiautomatico_e_automatico_sono_lo_stesso_cambio(db_session):
+    _venduta(db_session, cambio="Semiautomatico")
+    _auto(db_session, "nuova", cambio="Automatico", visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_potenza_e_cambio_mancanti_non_escludono(db_session):
+    _venduta(db_session, cv=116, cambio="Manuale")
+    _auto(db_session, "nuova", visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
 
 
 def test_un_venditore_fuori_dalla_rete_resta_un_altro_venditore(db_session):

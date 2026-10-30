@@ -23,6 +23,7 @@ sys.path.insert(0, "/app/src")
 from autosmart24.db.models import ScrapeEvent, ScrapeRun, TrackedBrand  # noqa: E402
 from autosmart24.networks import (  # noqa: E402
     SellerNetworks, collapse_duplicate_sales, collapse_twins_sold_together, deduplicate_networks,
+    misura_codici,
 )
 from autosmart24.removal import (  # noqa: E402
     RICONTROLLO_GIORNI, reclassify_late_republications, reclassify_removals, resolve_quarantine,
@@ -73,6 +74,9 @@ def main() -> int:
         # sale in the figure the BI is built on.
         nets = SellerNetworks.load()
         marked = deduplicate_networks(session, nets)
+        # Dopo il collegamento delle copie, su cui si misura: quali reti danno
+        # un codice di magazzino per account.
+        per_account = misura_codici(session, nets)
         collapsed = collapse_duplicate_sales(session, since=since)
         # Prima della regola delle ripubblicazioni, che di una copia venduta
         # insieme non fa un successore. Sugli ultimi 6 mesi come quella.
@@ -95,7 +99,8 @@ def main() -> int:
             print(f"  {reason:16} {n:>6}", flush=True)
         print(f"  {'TOTALE':16} {total:>6}", flush=True)
         print(f"  quarantene scadute confermate come vendite: {confirmed}", flush=True)
-        print(f"  reti: {len(nets.networks)} · copie marcate {marked} · vendite duplicate tolte {collapsed}", flush=True)
+        print(f"  reti: {len(nets.networks)} · copie marcate {marked} · vendite duplicate tolte {collapsed}"
+              f" · reti con un codice per account {len(per_account)}", flush=True)
 
         if args.dry_run:
             session.rollback()
