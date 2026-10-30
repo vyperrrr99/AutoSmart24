@@ -206,6 +206,13 @@ def _codice(row: Listing) -> str | None:
     return rif if rif and rif != row.id else None
 
 
+def _stessa_auto(networks: SellerNetworks, a: Listing, b: Listing) -> bool:
+    """Codice di magazzino, poi potenza e cambio: come _trova_successori."""
+    if _codice(a) and _codice(b) and networks.codice_confrontabile(a.dealer_id, b.dealer_id):
+        return _codice(a) == _codice(b)
+    return stessa_meccanica(b.fuel, a.power_cv, a.transmission, b.power_cv, b.transmission)
+
+
 def collapse_twins_sold_together(session: Session, networks: SellerNetworks, since: dt.datetime) -> int:
     """When two accounts of a network sell one car in the same round, keep one
     sale. Returns the number of copies demoted.
@@ -254,11 +261,7 @@ def collapse_twins_sold_together(session: Session, networks: SellerNetworks, sin
                 and (c.body_color is None or row.body_color is None or c.body_color == row.body_color)
                 and c.first_seen_at <= row.last_seen_at and row.first_seen_at <= c.last_seen_at
                 and abs(c.sold_at - row.sold_at) < SOLD_TOGETHER
-                and stessa_meccanica(row.fuel, c.power_cv, c.transmission, row.power_cv, row.transmission)
-                and not (
-                    _codice(c) and _codice(row) and _codice(c) != _codice(row)
-                    and networks.codice_confrontabile(c.dealer_id, row.dealer_id)
-                )
+                and _stessa_auto(networks, c, row)
             ), None)
             if canonical is None:
                 kept.append(row)

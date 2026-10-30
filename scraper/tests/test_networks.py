@@ -225,6 +225,14 @@ def test_sold_together_with_two_stock_codes_are_two_cars(db_session):
     assert collapse_twins_sold_together(db_session, per_account, since=SINCE) == 1
 
 
+def test_sold_together_with_one_stock_code_ignore_a_corrected_engine(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20), cv=170, rif="1000443968")
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25), cv=204, rif="1000443968")
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 1
+
+
 def _copy_pair(session, n, *, net_dealers=(1, 2), same_code=True):
     a, b = net_dealers
     _listing(session, f"orig{n}", dealer=a, km=50000 + n, rif=f"C{n}")

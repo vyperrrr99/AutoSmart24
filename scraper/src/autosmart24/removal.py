@@ -420,13 +420,18 @@ def _trova_successori(
                 tolleranza = TOLLERANZA_KM_SENZA_COLORE
             if abs(km - v.mileage_km) > v.mileage_km * tolleranza:
                 continue
-            if not stessa_meccanica(v.fuel, v.power_cv, v.transmission, cv, cambio):
-                continue
             stesso_account = dealer_id == v.dealer_id
-            # Due codici di magazzino diversi: il concessionario stesso le
-            # tiene come due auto distinte.
-            if (codice and codice_nuovo and codice != codice_nuovo
-                    and reti.codice_confrontabile(v.dealer_id, dealer_id)):
+            stesso_codice = False
+            if codice and codice_nuovo and reti.codice_confrontabile(v.dealer_id, dealer_id):
+                # Due codici di magazzino diversi: il concessionario stesso le
+                # tiene come due auto distinte.
+                if codice != codice_nuovo:
+                    continue
+                stesso_codice = True
+            # Con lo stesso codice una potenza o un cambio diversi sono un dato
+            # corretto su un annuncio, non un'altra auto: una GLC 220 d
+            # ripubblicata come 250 d, stessi km, prezzo e codice.
+            if not stesso_codice and not stessa_meccanica(v.fuel, v.power_cv, v.transmission, cv, cambio):
                 continue
             if visto > v.first_seen_at and v.quando - anticipo < visto <= v.quando + finestra:
                 successori[v.id] = (rid, RemovalReason.REPUBLISHED_LATE)

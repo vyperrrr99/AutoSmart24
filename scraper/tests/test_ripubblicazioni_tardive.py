@@ -404,6 +404,16 @@ def test_semiautomatico_e_automatico_sono_lo_stesso_cambio(db_session):
     assert reclassify_late_republications(db_session, now=ORA) == 1
 
 
+def test_con_lo_stesso_codice_potenza_e_cambio_diversi_sono_un_dato_corretto(db_session):
+    # La GLC 220 d ripubblicata come 250 d: stessi km, prezzo e codice.
+    _venduta(db_session, fuel="Diesel", cv=170, cambio="Manuale", rif="1000443968")
+    _auto(db_session, "nuova", fuel="Diesel", cv=204, cambio="Automatico", rif="1000443968",
+          visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
 def test_potenza_e_cambio_mancanti_non_escludono(db_session):
     _venduta(db_session, cv=116, cambio="Manuale")
     _auto(db_session, "nuova", visto=_giorni(3))
