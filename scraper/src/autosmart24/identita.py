@@ -31,3 +31,34 @@ def stessa_meccanica(fuel: str | None, cv_a: int | None, cambio_a: str | None,
     if not elettrificata and cv_a and cv_b and abs(cv_a - cv_b) > TOLLERANZA_CV:
         return False
     return True
+
+
+def stesso_formato(codice_a: str, codice_b: str) -> bool:
+    """Se due codici di magazzino vengono dallo stesso gestionale, e solo
+    allora due codici diversi dicono due auto diverse.
+
+    Il 31/10/2026 l'utente ha riconosciuto come la stessa auto una Kia Sportage
+    di Ceccato con il codice 1000393068 su un account e 10756057 sull'altro:
+    Ceccato usa una serie da 10 cifre e una da 8, Gruppo Carmeli scrive
+    U_1091679_5 dove l'altro account ha 1091679. Fra le copie sicure (stessi km
+    e prezzo su due account, 2.513 con il codice su entrambi) i codici sono
+    diversi 6 volte; fra le 183 vendite che il codice diverso teneva distinte,
+    86 avevano due formati diversi, e di queste 54 lo stesso prezzo.
+    """
+    return len(codice_a) == len(codice_b) and codice_a.isdigit() == codice_b.isdigit()
+
+
+def gemelli_esatti(km_a: int | None, prezzo_a: int | None,
+                   km_b: int | None, prezzo_b: int | None) -> bool:
+    """Stessi km al chilometro e stesso prezzo: la stessa auto anche se potenza
+    o cambio dicono altro, cioe' un dato sbagliato su uno dei due annunci.
+
+    Una Kia Picanto a 50.906 km e 10.500 EUR, automatica su un account e
+    manuale sull'altro: l'utente l'ha riconosciuta come la stessa auto il
+    31/10/2026. I km tondi (46.000) sono una stima del venditore e due auto
+    diverse li condividono, quindi non bastano.
+    """
+    return (
+        km_a is not None and km_a == km_b and km_a % 1000 != 0
+        and prezzo_a is not None and prezzo_a == prezzo_b
+    )

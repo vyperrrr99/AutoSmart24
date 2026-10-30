@@ -30,11 +30,11 @@ ORA = dt.datetime(2026, 10, 10, 12, 0)
 
 def _auto(session, listing_id, *, dealer=1, km=80000, fuel="Benzina", model="Panda",
           year=2019, status="active", sold_at=None, visto=None, duplicate_of=None,
-          colore="Bianco", rif=None, cv=None, cambio=None):
+          colore="Bianco", rif=None, cv=None, cambio=None, prezzo=10000):
     visto = visto or VENDUTA_IL - dt.timedelta(days=40)
     session.add(Listing(
         id=listing_id, brand="Fiat", model=model, fuel=fuel,
-        first_registration=dt.date(year, 1, 1), mileage_km=km, price=10000,
+        first_registration=dt.date(year, 1, 1), mileage_km=km, price=prezzo,
         url=f"https://x/{listing_id}", dealer_id=dealer, duplicate_of=duplicate_of,
         body_color=colore, cross_reference_id=rif, power_cv=cv, transmission=cambio,
         first_seen_at=visto, last_seen_at=visto, last_checked_at=visto,
@@ -361,6 +361,50 @@ def test_nelle_reti_con_un_codice_solo_due_codici_diversi_sono_due_auto(db_sessi
     db_session.commit()
     assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
     assert db_session.get(Listing, "v").republished_as == "stesso-codice"
+
+
+def test_due_codici_di_formato_diverso_non_si_smentiscono(db_session):
+    # Ceccato, 31/10/2026: una Kia Sportage con 1000393068 su un account e
+    # 10756057 sull'altro, riconosciuta dall'utente come la stessa auto.
+    _venduta(db_session, km=13220, rif="1000393068")
+    _auto(db_session, "altro-account", dealer=2, km=13441, rif="10756057", visto=_giorni(0))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+
+
+def test_km_e_prezzo_identici_prevalgono_sul_cambio(db_session):
+    # Una Kia Picanto a 50.906 km e 10.500 EUR, automatica su un annuncio e
+    # manuale sull'altro: per l'utente la stessa auto.
+    _venduta(db_session, km=50906, cambio="Automatico", cv=67, prezzo=10500)
+    _auto(db_session, "nuova", km=50906, cambio="Manuale", cv=84, prezzo=10500, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 1
+
+
+def test_km_identici_con_prezzo_diverso_non_prevalgono_sul_cambio(db_session):
+    _venduta(db_session, km=50906, cambio="Automatico", prezzo=10500)
+    _auto(db_session, "nuova", km=50906, cambio="Manuale", prezzo=9900, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_km_tondi_identici_non_prevalgono_sul_cambio(db_session):
+    _venduta(db_session, km=46000, cambio="Manuale", prezzo=18200)
+    _auto(db_session, "nuova", km=46000, cambio="Automatico", prezzo=18200, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
+def test_km_e_prezzo_identici_non_prevalgono_su_due_codici(db_session):
+    _venduta(db_session, km=50906, rif="1090784")
+    _auto(db_session, "nuova", km=50906, rif="1090783", visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0
 
 
 def test_una_potenza_diversa_e_un_altra_auto(db_session):

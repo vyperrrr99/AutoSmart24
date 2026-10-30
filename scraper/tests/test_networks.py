@@ -208,11 +208,29 @@ def test_twins_sold_more_than_two_days_apart_are_two_sales(db_session):
 
 def test_sold_together_needs_the_same_engine_and_gearbox(db_session):
     _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20), cv=150, gearbox="Automatico")
-    _sold(db_session, "power", dealer=2, seen=dt.datetime(2026, 7, 25), cv=116, gearbox="Automatico")
-    _sold(db_session, "gearbox", dealer=3, seen=dt.datetime(2026, 7, 25), cv=150, gearbox="Manuale")
+    _sold(db_session, "power", dealer=2, seen=dt.datetime(2026, 7, 25), cv=116, gearbox="Automatico",
+          price=18499)
+    _sold(db_session, "gearbox", dealer=3, seen=dt.datetime(2026, 7, 25), cv=150, gearbox="Manuale",
+          price=18799)
     db_session.commit()
 
     assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 0
+
+
+def test_sold_together_at_the_same_km_and_price_ignore_the_gearbox(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20), gearbox="Automatico")
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25), gearbox="Manuale")
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 1
+
+
+def test_sold_together_with_codes_of_two_formats_are_not_told_apart(db_session):
+    _sold(db_session, "first", dealer=1, seen=dt.datetime(2026, 7, 20), rif="1000393068")
+    _sold(db_session, "second", dealer=2, seen=dt.datetime(2026, 7, 25), rif="10756057")
+    db_session.commit()
+
+    assert collapse_twins_sold_together(db_session, NET, since=SINCE) == 1
 
 
 def test_sold_together_with_two_stock_codes_are_two_cars(db_session):
