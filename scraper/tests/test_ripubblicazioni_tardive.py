@@ -373,6 +373,16 @@ def test_due_codici_di_formato_diverso_non_si_smentiscono(db_session):
     assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
 
 
+def test_due_codici_di_formato_diverso_con_km_e_prezzo_diversi_sono_due_auto(db_session):
+    # L'Audi A4 allroad del 31/10/2026: 50.000 km e 38.900 EUR contro 49.000 km
+    # e 20.900 EUR, codici 9853909 e 24154614.
+    _venduta(db_session, km=50000, rif="9853909", prezzo=38900)
+    _auto(db_session, "nuova", km=49000, rif="24154614", prezzo=20900, visto=_giorni(3))
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA) == 0
+
+
 def test_km_e_prezzo_identici_prevalgono_sul_cambio(db_session):
     # Una Kia Picanto a 50.906 km e 10.500 EUR, automatica su un annuncio e
     # manuale sull'altro: per l'utente la stessa auto.

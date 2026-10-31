@@ -62,3 +62,20 @@ def gemelli_esatti(km_a: int | None, prezzo_a: int | None,
         km_a is not None and km_a == km_b and km_a % 1000 != 0
         and prezzo_a is not None and prezzo_a == prezzo_b
     )
+
+
+def codici_discordi(codice_a: str, codice_b: str, km_a: int | None, prezzo_a: int | None,
+                    km_b: int | None, prezzo_b: int | None) -> bool:
+    """Se due codici di magazzino dicono due auto diverse.
+
+    Due codici dello stesso formato diversi, si'. Di due formati diversi
+    possono essere la stessa auto passata da una serie all'altra, ma solo se
+    i km o il prezzo sono identici: decisione dell'utente del 31/10/2026, su
+    478 coppie di cui 55 con km e prezzo diversi, come un'Audi A4 allroad a
+    50.000 km e 38.900 EUR contro una a 49.000 km e 20.900 EUR.
+    """
+    if codice_a == codice_b:
+        return False
+    if stesso_formato(codice_a, codice_b):
+        return True
+    return km_a != km_b and prezzo_a != prezzo_b

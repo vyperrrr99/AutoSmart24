@@ -28,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
-from autosmart24.identita import gemelli_esatti, stessa_meccanica, stesso_formato
+from autosmart24.identita import codici_discordi, gemelli_esatti, stessa_meccanica
 
 DEFAULT_REGISTRY = Path("/app/config/reti-venditori.yaml")
 
@@ -210,8 +210,11 @@ def _stessa_auto(networks: SellerNetworks, a: Listing, b: Listing) -> bool:
     """Codice di magazzino, poi km e prezzo, poi potenza e cambio: come
     _trova_successori."""
     ca, cb = _codice(a), _codice(b)
-    if ca and cb and stesso_formato(ca, cb) and networks.codice_confrontabile(a.dealer_id, b.dealer_id):
-        return ca == cb
+    if ca and cb and networks.codice_confrontabile(a.dealer_id, b.dealer_id):
+        if codici_discordi(ca, cb, a.mileage_km, a.price, b.mileage_km, b.price):
+            return False
+        if ca == cb:
+            return True
     if gemelli_esatti(a.mileage_km, a.price, b.mileage_km, b.price):
         return True
     return stessa_meccanica(b.fuel, a.power_cv, a.transmission, b.power_cv, b.transmission)

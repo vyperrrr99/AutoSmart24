@@ -31,7 +31,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
-from autosmart24.identita import gemelli_esatti, stessa_meccanica, stesso_formato
+from autosmart24.identita import codici_discordi, gemelli_esatti, stessa_meccanica
 from autosmart24.networks import SellerNetworks
 
 # A dealer must lose BOTH a meaningful number of cars AND most of its stock.
@@ -423,13 +423,12 @@ def _trova_successori(
                 continue
             stesso_account = dealer_id == v.dealer_id
             stesso_codice = False
-            if (codice and codice_nuovo and stesso_formato(codice, codice_nuovo)
-                    and reti.codice_confrontabile(v.dealer_id, dealer_id)):
+            if codice and codice_nuovo and reti.codice_confrontabile(v.dealer_id, dealer_id):
                 # Due codici di magazzino diversi: il concessionario stesso le
                 # tiene come due auto distinte.
-                if codice != codice_nuovo:
+                if codici_discordi(codice, codice_nuovo, v.mileage_km, v.price, km, prezzo):
                     continue
-                stesso_codice = True
+                stesso_codice = codice == codice_nuovo
             # Con lo stesso codice, o con km e prezzo identici, una potenza o un
             # cambio diversi sono un dato sbagliato su un annuncio, non un'altra
             # auto: una GLC 220 d ripubblicata come 250 d, stessi km, prezzo e
