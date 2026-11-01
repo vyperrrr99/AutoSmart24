@@ -545,3 +545,31 @@ def test_due_copie_vendute_insieme_restano_una_vendita_con_tutte_e_due_le_regole
     assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
     vendute = [r.id for r in db_session.query(Listing).filter_by(status="sold")]
     assert vendute == ["v"]
+
+
+def test_un_successore_che_riporta_alla_vendita_attraverso_una_copia_e_scartato(db_session):
+    # BI, 01/11/2026: A -> B gia' scritto, C copia di A. B -> C si legge
+    # B -> A, e con A -> B fa un ciclo.
+    _auto(db_session, "A", dealer=1, status="removed", visto=_giorni(-10))
+    _venduta(db_session, "B", dealer=2, visto=_giorni(-5))
+    _auto(db_session, "C", dealer=1, status="removed", duplicate_of="A", visto=_giorni(1))
+    db_session.flush()
+    a = db_session.get(Listing, "A")
+    a.removal_reason, a.republished_as = RemovalReason.REPUBLISHED_LATE, "B"
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 0
+    assert db_session.get(Listing, "B").status == "sold"
+
+
+def test_un_successore_senza_ciclo_resta(db_session):
+    _auto(db_session, "A", dealer=1, status="removed", visto=_giorni(-10))
+    _venduta(db_session, "B", dealer=2, visto=_giorni(-5))
+    _auto(db_session, "C", dealer=1, visto=_giorni(1))
+    db_session.flush()
+    a = db_session.get(Listing, "A")
+    a.removal_reason, a.republished_as = RemovalReason.REPUBLISHED_LATE, "B"
+    db_session.commit()
+
+    assert reclassify_late_republications(db_session, now=ORA, reti=RETE) == 1
+    assert db_session.get(Listing, "B").republished_as == "C"

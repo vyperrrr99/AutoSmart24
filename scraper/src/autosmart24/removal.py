@@ -442,7 +442,52 @@ def _trova_successori(
             if not stesso_account and visto <= v.quando - anticipo and ultimo > v.quando + ANCORA_IN_VENDITA:
                 successori[v.id] = (rid, RemovalReason.TWIN_ON_SALE)
                 break
-    return successori
+    return _senza_cicli(session, successori, vendite)
+
+
+def _senza_cicli(session: Session, successori: dict, vendite) -> dict:
+    """Scarta i successori che chiuderebbero un ciclo di ripubblicazioni.
+
+    Segnalato dalla BI il 31/10 e l'01/11/2026: con le reti come venditore
+    solo, una Autohero a 136.327 km su sei account, vista il 05 e il 06/08,
+    era diventata A -> B -> C, con C copia di A. Chi legge le ripubblicazioni
+    sostituisce una copia con il suo originale, quindi vede A -> B -> A, e il
+    silver si ferma. Il successore si segue cosi', attraverso gli originali e
+    i collegamenti gia' scritti; se torna alla vendita, la vendita resta.
+    """
+    if not successori:
+        return successori
+    copia_di = dict(session.execute(
+        select(Listing.id, Listing.duplicate_of).where(Listing.duplicate_of.is_not(None))
+    ).all())
+    segue = dict(session.execute(
+        select(Listing.id, Listing.republished_as).where(Listing.republished_as.is_not(None))
+    ).all())
+    # Le vendite che si stanno riesaminando non hanno ancora un successore.
+    for v in vendite:
+        segue.pop(v.id, None)
+
+    def originale(x: str) -> str:
+        visti = set()
+        while x in copia_di and x not in visti:
+            visti.add(x)
+            x = copia_di[x]
+        return x
+
+    tenuti: dict[str, tuple[str, str]] = {}
+    for v in sorted(vendite, key=lambda v: (v.quando, v.id)):
+        if v.id not in successori:
+            continue
+        sid = successori[v.id][0]
+        x, visti = originale(sid), set()
+        while x != v.id and x in segue and x not in visti:
+            visti.add(x)
+            x = originale(segue[x])
+        if x == v.id:
+            continue
+        segue[v.id] = sid
+        tenuti[v.id] = successori[v.id]
+    return tenuti
 
 
 _COLONNE_VENDITA = (
