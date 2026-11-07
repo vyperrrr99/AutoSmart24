@@ -152,6 +152,16 @@ def _fingerprint(row: Listing) -> tuple:
     )
 
 
+# Misurato il 07/11/2026: 115 annunci marcati come copia erano comparsi piu' di
+# 12 ore dopo che l'originale e tutte le sue copie erano spariti, 90 sullo
+# stesso account. Due concessionari ripubblicano le stesse auto ogni due
+# settimane, e ogni ripubblicazione diventava una copia del primo annuncio: la
+# catena si spezzava, e l'auto risultava venduta due volte o con i giorni
+# contati dall'ultimo annuncio. Dodici ore come ANCORA_IN_VENDITA: nello stesso
+# giro gli account di una rete si leggono a minuti di distanza.
+STACCO_RIPUBBLICAZIONE = dt.timedelta(hours=12)
+
+
 def deduplicate_networks(session: Session, networks: SellerNetworks) -> int:
     """Point every copy at one canonical listing. Returns copies marked.
 
@@ -185,12 +195,20 @@ def deduplicate_networks(session: Session, networks: SellerNetworks) -> int:
         # market, and every time-to-sell figure is measured from it. A copy
         # published later is a replica, not a new arrival.
         members.sort(key=lambda r: (r.first_seen_at, r.id))
-        canonical = members[0]
-        if canonical.duplicate_of is not None:
-            canonical.duplicate_of = None
-        for copy in members[1:]:
-            if copy.duplicate_of != canonical.id:
-                copy.duplicate_of = canonical.id
+        canonical, fine = None, None
+        for row in members:
+            # Una copia e' online insieme al suo originale. Un annuncio comparso
+            # dopo che tutto il gruppo era sparito e' una ripubblicazione: il
+            # vecchio resta "active" finche' non viene segnato venduto, e
+            # intanto lo si vedeva qui -- vedi STACCO_RIPUBBLICAZIONE.
+            if canonical is None or row.first_seen_at > fine + STACCO_RIPUBBLICAZIONE:
+                canonical, fine = row, row.last_seen_at
+                if row.duplicate_of is not None:
+                    row.duplicate_of = None
+                continue
+            fine = max(fine, row.last_seen_at)
+            if row.duplicate_of != canonical.id:
+                row.duplicate_of = canonical.id
                 marked += 1
     return marked
 

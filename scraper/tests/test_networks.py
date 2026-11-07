@@ -128,6 +128,52 @@ def test_when_the_canonical_disappears_a_survivor_is_promoted(db_session):
     assert db_session.get(Listing, "alive").duplicate_of is None, "the survivor becomes canonical"
 
 
+def test_a_republication_after_the_original_vanished_is_not_a_copy(db_session):
+    """Segnalato il 07/11/2026: una BMW 320 a 12.420 km ripubblicata sullo
+    stesso account il giorno dopo la sparizione. Il vecchio annuncio era ancora
+    "active", non ancora segnato venduto, e il nuovo ne diventava la copia: la
+    catena delle ripubblicazioni si spezzava lì."""
+    old = _listing(db_session, "old", dealer=1, seen=dt.datetime(2026, 7, 1, 6, 0))
+    old.last_seen_at = dt.datetime(2026, 8, 2, 20, 0)
+    new = _listing(db_session, "new", dealer=1, seen=dt.datetime(2026, 8, 3, 21, 0))
+    new.duplicate_of = "old"  # come lo aveva marcato la regola precedente
+    db_session.commit()
+
+    deduplicate_networks(db_session, NET)
+
+    assert db_session.get(Listing, "new").duplicate_of is None
+    assert db_session.get(Listing, "old").duplicate_of is None
+
+
+def test_a_copy_read_minutes_after_the_original_left_is_still_a_copy(db_session):
+    """Nello stesso giro gli account si leggono a minuti di distanza: la copia
+    sull'altro account puo' risultare comparsa dopo l'ultimo avvistamento
+    dell'originale senza esserne la ripubblicazione."""
+    canon = _listing(db_session, "canon", dealer=1, seen=dt.datetime(2026, 7, 1, 6, 0))
+    canon.last_seen_at = dt.datetime(2026, 8, 3, 20, 0)
+    _listing(db_session, "copy", dealer=2, seen=dt.datetime(2026, 8, 3, 20, 40))
+    db_session.commit()
+
+    deduplicate_networks(db_session, NET)
+
+    assert db_session.get(Listing, "copy").duplicate_of == "canon"
+
+
+def test_a_late_copy_joins_the_group_while_another_copy_is_online(db_session):
+    """L'originale e' sparito ma una sua copia no: l'auto e' ancora in vendita,
+    e un terzo account che la pubblica ora ne e' un'altra copia."""
+    canon = _listing(db_session, "canon", dealer=1, seen=dt.datetime(2026, 7, 1, 6, 0))
+    canon.last_seen_at = dt.datetime(2026, 7, 10, 6, 0)
+    _listing(db_session, "copy", dealer=2, seen=dt.datetime(2026, 7, 5, 6, 0))
+    _listing(db_session, "late", dealer=3, seen=dt.datetime(2026, 8, 1, 6, 0))
+    db_session.commit()
+
+    deduplicate_networks(db_session, NET)
+
+    assert db_session.get(Listing, "copy").duplicate_of == "canon"
+    assert db_session.get(Listing, "late").duplicate_of == "canon"
+
+
 def test_duplicates_are_not_counted_as_separate_sales(db_session):
     """Nine listings disappearing together are one car sold, not nine."""
     gone = dt.datetime(2026, 8, 4, 5, 0)
