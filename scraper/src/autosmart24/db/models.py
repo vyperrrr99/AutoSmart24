@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint,
+    Boolean, Date, DateTime, Float, ForeignKey, Integer, SmallInteger, String, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -44,6 +44,12 @@ class Listing(Base):
     fuel: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     first_registration: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
+    # Dalla scheda di dettaglio, quando il venditore li dichiara (circa un
+    # annuncio su quattro): un'auto importata puo' essere costruita anni prima
+    # della prima immatricolazione italiana. NULL vuol dire "non detto", non
+    # "uguale all'immatricolazione".
+    production_year: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    original_market: Mapped[str | None] = mapped_column(String(64), nullable=True)
     mileage_km: Mapped[int | None] = mapped_column(Integer, nullable=True)
     power_kw: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # La BI riconosce le versioni sportive (i20 N, GR Yaris, Fiesta ST...) dalla

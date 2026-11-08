@@ -29,7 +29,7 @@ def _fake_detail_data(listing_id: str) -> dict:
         "emission_class": None, "upholstery": None, "upholstery_color": None,
         "is_conditional_price": None, "interaction_count": None, "favorites_count": None,
         "new_driver_suitable": None, "dealer": None,
-        "paint_type": None, "body_color_original": None, "equipment": None,
+        "production_year": None, "original_market": None, "paint_type": None, "body_color_original": None, "equipment": None,
         **{c: None for c in EQUIPMENT_COLUMNS},
     }
 

@@ -298,7 +298,7 @@ def _full_detail_data(**overrides) -> dict:
         "emission_class": None, "upholstery": None, "upholstery_color": None,
         "is_conditional_price": None, "interaction_count": None, "favorites_count": None,
         "new_driver_suitable": None, "dealer": None,
-        "paint_type": None, "body_color_original": None, "equipment": None,
+        "production_year": None, "original_market": None, "paint_type": None, "body_color_original": None, "equipment": None,
         # Presi dal modulo, non riscritti a mano: aggiungere una decima
         # dotazione non deve rompere ogni test che sfiora l'arricchimento.
         **{c: None for c in EQUIPMENT_COLUMNS},

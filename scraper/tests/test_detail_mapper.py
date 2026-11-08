@@ -216,3 +216,28 @@ def test_map_detail_listing_leaves_equipment_unknown_when_absent():
     assert mapped["equipment"] is None
     assert mapped["has_sunroof"] is None
     assert mapped["has_alloy_wheels"] is None
+
+
+def test_map_detail_listing_extracts_production_year_and_original_market():
+    """Caso Auto1 TX23858 dell'01/11/2026: una Q3 immatricolata nel 2023 ma
+    fabbricata nel 2016. La pagina AutoScout porta lo stesso dato."""
+    ld = _listing_details()
+    ld["vehicle"].update({"productionYear": "2016", "originalMarket": "Germania"})
+
+    mapped = map_detail_listing(ld)
+
+    assert mapped["production_year"] == 2016
+    assert mapped["original_market"] == "Germania"
+    assert mapped["first_registration"].isoformat() == "2026-04-01", "l'immatricolazione resta la sua"
+
+
+def test_map_detail_listing_leaves_production_year_unknown_when_absent():
+    """Mai l'anno di immatricolazione al suo posto: la regola della BI deve
+    poter distinguere "non detto" da "uguale"."""
+    ld = _listing_details()
+    ld["vehicle"].update({"productionYear": None, "originalMarket": ""})
+
+    mapped = map_detail_listing(ld)
+
+    assert mapped["production_year"] is None
+    assert mapped["original_market"] is None

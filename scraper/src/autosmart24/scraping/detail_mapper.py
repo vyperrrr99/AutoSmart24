@@ -26,6 +26,12 @@ def _parse_weight_kg(value: str | None) -> int | None:
     return int(digits) if digits else None
 
 
+def _parse_year(value) -> int | None:
+    """"2016" o 2016 -> 2016; vuoto o non numerico -> None."""
+    text = str(value).strip() if value is not None else ""
+    return int(text) if text.isdigit() and len(text) == 4 else None
+
+
 def extract_dealer(ld: dict) -> dict | None:
     seller = ld.get("seller") or {}
     if not seller.get("isDealer") or seller.get("id") is None:
@@ -65,6 +71,8 @@ def map_detail_listing(ld: dict) -> dict:
         "transmission": vehicle.get("transmissionType"),
         "fuel": (vehicle.get("fuelCategory") or {}).get("formatted"),
         "first_registration": dt.date.fromisoformat(first_registration_raw) if first_registration_raw else None,
+        "production_year": _parse_year(vehicle.get("productionYear")),
+        "original_market": vehicle.get("originalMarket") or None,
         "mileage_km": vehicle.get("mileageInKmRaw"),
         "power_kw": vehicle.get("rawPowerInKw"),
         "power_cv": vehicle.get("rawPowerInHp"),

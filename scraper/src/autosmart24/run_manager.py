@@ -182,6 +182,8 @@ def process_detail_backlog(
                         is_conditional_price=detail["is_conditional_price"],
                     ))
 
+                row.production_year = detail["production_year"]
+                row.original_market = detail["original_market"]
                 row.power_kw = detail["power_kw"]
                 row.power_cv = detail["power_cv"]
                 row.displacement_ccm = detail["displacement_ccm"]
