@@ -131,6 +131,7 @@ def test_run_brand_sweep_records_new_listing(db_session):
     listing = db_session.get(Listing, "new-1")
     assert listing is not None
     assert listing.status == "active"
+    assert listing.status_origin == "ricerca_nuovo"
     assert listing.price == 15000
     history = db_session.query(PriceHistory).filter_by(listing_id="new-1").all()
     assert len(history) == 1
@@ -192,6 +193,7 @@ def test_run_brand_sweep_relists_a_previously_sold_listing_that_reappears(db_ses
 
     listing = db_session.get(Listing, "relist-1")
     assert listing.status == "active"
+    assert listing.status_origin == "ricerca_ritorno"
     assert listing.sold_at is None
     assert listing.price == 11000
 
@@ -222,6 +224,7 @@ def test_run_brand_sweep_confirms_sold_when_detail_confirms(db_session):
     assert run.sold_detected == 1
     listing = db_session.get(Listing, "missing-1")
     assert listing.status == "sold"
+    assert listing.status_origin == "conferma_vendita"
     assert listing.sold_at is not None
 
 

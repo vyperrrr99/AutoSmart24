@@ -123,6 +123,10 @@ class Listing(Base):
     last_checked_at: Mapped[dt.datetime] = mapped_column(DateTime, nullable=False)
 
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    # Chi ha cambiato lo stato, solo per il registro dei cambi di stato: il
+    # trigger della migrazione 0019 lo copia in listing_status_history e lo
+    # riporta a NULL. Si scrive con autosmart24.stato.cambia_stato.
+    status_origin: Mapped[str | None] = mapped_column(String(48), nullable=True)
     # Why a listing left, when it left for a reason other than being sold.
     # NULL on everything else, so "sold" keeps meaning sold without a caller
     # having to remember a second condition.

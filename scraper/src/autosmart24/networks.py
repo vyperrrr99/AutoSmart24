@@ -28,6 +28,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
+from autosmart24 import stato
+from autosmart24.stato import cambia_stato
 from autosmart24.identita import codici_discordi, gemelli_esatti, stessa_meccanica
 
 DEFAULT_REGISTRY = Path("/app/config/reti-venditori.yaml")
@@ -292,7 +294,7 @@ def collapse_twins_sold_together(session: Session, networks: SellerNetworks, sin
                 kept.append(row)
                 continue
             row.duplicate_of = canonical.id
-            row.status = "removed"
+            cambia_stato(row, "removed", stato.RETI_GEMELLE)
             row.removal_reason = "duplicate_listing"
             row.sold_at = None
             demoted += 1
@@ -337,7 +339,7 @@ def collapse_duplicate_sales(session: Session, since: dt.datetime) -> int:
     ).scalars().all()
 
     for row in copies:
-        row.status = "removed"
+        cambia_stato(row, "removed", stato.RETI_VENDITE_DUPLICATE)
         row.removal_reason = "duplicate_listing"
         # The sale belongs to the canonical listing alone.
         row.sold_at = None

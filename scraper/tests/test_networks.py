@@ -192,6 +192,7 @@ def test_duplicates_are_not_counted_as_separate_sales(db_session):
     for i in range(2):
         row = db_session.get(Listing, f"copy-{i}")
         assert row.status == "removed"
+        assert row.status_origin == "reti_vendite_duplicate"
         assert row.sold_at is None
 
 
@@ -226,6 +227,7 @@ def test_two_accounts_selling_one_car_in_one_round_make_one_sale(db_session):
     first, second = db_session.get(Listing, "first"), db_session.get(Listing, "second")
     assert first.status == "sold", "the oldest sighting keeps the sale"
     assert second.status == "removed"
+    assert second.status_origin == "reti_gemelle_vendute_insieme"
     assert second.removal_reason == "duplicate_listing"
     assert second.sold_at is None
     assert second.duplicate_of == "first"

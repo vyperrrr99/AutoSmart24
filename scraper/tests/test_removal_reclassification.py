@@ -115,6 +115,7 @@ def test_a_republished_ad_is_recognised_by_reference_and_fingerprint_together(db
 
     row = db_session.get(Listing, "old")
     assert row.status == "removed"
+    assert row.status_origin == "riclassificazione_sparizioni"
     assert row.removal_reason == RemovalReason.REPUBLISHED
     # Quale annuncio la continua (richiesta BI del 12/10/2026).
     assert row.republished_as == "new"
@@ -240,6 +241,7 @@ def test_a_dealer_closure_goes_to_quarantine_not_straight_out_of_the_sales(db_se
 
     row = db_session.get(Listing, "c-0")
     assert row.status == "quarantine"
+    assert row.status_origin == "riclassificazione_sparizioni"
     assert row.removal_reason == RemovalReason.DEALER_CLOSURE
     assert row.sold_at == SOLD_AT, "the disappearance date must survive the wait"
 
@@ -267,6 +269,7 @@ def test_quarantine_becomes_a_sale_once_the_absence_is_long_enough(db_session):
 
     row = db_session.get(Listing, "waited")
     assert row.status == "sold"
+    assert row.status_origin == "riclassificazione_quarantena"
     assert row.sold_at == gone_at, "the sale is dated when the car vanished"
     assert row.removal_reason == RemovalReason.QUARANTINE_EXPIRED, \
         "a sale confirmed by absence is evidentially different from one observed"
@@ -384,6 +387,7 @@ def test_a_redirect_sale_with_no_dealer_id_is_stripped(db_session):
     assert removed == 1
     row = db_session.get(Listing, "redirect-ignoto")
     assert row.status == "removed"
+    assert row.status_origin == "riclassificazione_redirect"
     assert row.removal_reason == RemovalReason.REDIRECT_UNVERIFIED
     assert row.sold_at is None, "non e' piu' contata come vendita, quindi niente data di vendita"
 

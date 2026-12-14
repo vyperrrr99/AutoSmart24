@@ -58,6 +58,7 @@ def test_una_ripubblicazione_tre_giorni_dopo_toglie_la_vendita(db_session):
     assert reclassify_late_republications(db_session, now=ORA) == 1
     v = db_session.get(Listing, "v")
     assert v.status == "removed"
+    assert v.status_origin == "riclassificazione_ripubblicazioni_tardive"
     assert v.removal_reason == RemovalReason.REPUBLISHED_LATE
     assert v.sold_at is None, "la data di vendita va con la vendita"
 

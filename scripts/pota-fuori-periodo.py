@@ -105,6 +105,9 @@ def main() -> int:
         return 0
 
     with engine.connect() as conn:
+        # Le cancellazioni finiscono nel registro dei cambi di stato
+        # (migrazione 0019) con questa origine invece di «non_dichiarata».
+        conn.execute(text("SELECT set_config('autosmart24.origine', 'pota_fuori_periodo', false)"))
         soglie = {n: dt.date(anno_corrente - a, 1, 1) for n, a in marche if a is not None}
         prezzi = listati = 0
         for nome, soglia in soglie.items():

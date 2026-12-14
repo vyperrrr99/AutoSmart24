@@ -17,6 +17,8 @@ from autosmart24.scraping.change_detection import diff_sweep
 from autosmart24.scraping.concurrency import run_worker_pool
 from autosmart24.scraping.coverage import assess_coverage
 from autosmart24.marca import marca_da_salvare, stessa_marca
+from autosmart24 import stato
+from autosmart24.stato import cambia_stato
 from autosmart24.scraping.crawler import CrawlReport, crawl_brand
 from autosmart24.scraping.detail_queue import fetch_detail
 from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
@@ -414,7 +416,7 @@ def run_brand_sweep(
                                 + (f" ({gone_for} giorni)" if gone_for is not None else ""),
                                 url=snippet["url"],
                             )
-                        row.status = "active"
+                        cambia_stato(row, "active", stato.RICERCA_RITORNO)
                         row.sold_at = None
                         row.removal_reason = None
                         # Legami di quando era fuori vendita: il successore di
@@ -448,6 +450,7 @@ def run_brand_sweep(
                             id=listing_id,
                             cross_reference_id=snippet["cross_reference_id"],
                             brand=marca_da_salvare(snippet["brand"], brand.display_name),
+                            status_origin=stato.RICERCA_NUOVO,
                             model=snippet["model"],
                             model_group=snippet["model_group"],
                             variant=snippet["variant"],
@@ -747,7 +750,7 @@ def run_brand_sweep(
                     # chi no. Non entra in nessuna decisione, per ora.
                     row.redirect_to = result.redirect_to
                     if looks_removed(result, row.brand):
-                        row.status = "sold"
+                        cambia_stato(row, "sold", stato.CONFERMA_VENDITA)
                         row.sold_at = confirm_now
                         sold_count += 1
                         # looks_removed is a bool and does not say which of

@@ -28,6 +28,8 @@ import datetime as dt
 from collections import Counter, defaultdict
 
 from sqlalchemy import or_, select, update
+from autosmart24 import stato
+from autosmart24.stato import cambia_stato
 from sqlalchemy.orm import Session
 
 from autosmart24.db.models import Listing
@@ -200,9 +202,9 @@ def reclassify_removals(session: Session, since: dt.datetime) -> Counter:
             # not decided -- and sold_at is KEPT, because it records when the
             # car left the market. Resolving later with the confirmation date
             # would add a month to every quarantined car's time-to-sell.
-            row.status = "quarantine"
+            cambia_stato(row, "quarantine", stato.RICLASSIFICAZIONE_SPARIZIONI)
         else:
-            row.status = "removed"
+            cambia_stato(row, "removed", stato.RICLASSIFICAZIONE_SPARIZIONI)
             # These two are observations, not inferences: the car is visibly
             # still on sale. The sale date goes with the sale, and leaving it
             # set would let any query filtering on the date alone keep counting
@@ -241,7 +243,7 @@ def strip_unverifiable_redirect_sales(session: Session) -> int:
         )
     ).scalars().all()
     for row in rows:
-        row.status = "removed"
+        cambia_stato(row, "removed", stato.RICLASSIFICAZIONE_REDIRECT)
         row.removal_reason = RemovalReason.REDIRECT_UNVERIFIED
         row.sold_at = None
     return len(rows)
@@ -272,7 +274,7 @@ def resolve_quarantine(session: Session, now: dt.datetime, days: int = QUARANTIN
     # normali non puo' comunque essere pronto.
     rows = [r for r in rows if risolvibile_dal(r.sold_at, days) <= now]
     for row in rows:
-        row.status = "sold"
+        cambia_stato(row, "sold", stato.RICLASSIFICAZIONE_QUARANTENA)
         # Distinct from a directly observed sale: this one rests on a month of
         # absence, and a later reader should be able to tell the two apart.
         row.removal_reason = RemovalReason.QUARANTINE_EXPIRED
@@ -533,6 +535,7 @@ def reclassify_late_republications(
         return len(successori)
     session.execute(update(Listing), [
         {"id": vid, "status": "removed", "sold_at": None,
+         "status_origin": stato.RICLASSIFICAZIONE_RIPUBBLICAZIONI,
          "removal_reason": motivo, "republished_as": sid}
         for vid, (sid, motivo) in successori.items()
     ])
