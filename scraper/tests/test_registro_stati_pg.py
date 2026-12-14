@@ -142,3 +142,75 @@ def test_la_cancellazione_si_registra_e_la_storia_resta(session):
         (None, "sold", "ricerca_nuovo"),
         ("sold", None, "pota_fuori_periodo"),
     ]
+
+
+def test_con_la_sessione_di_produzione_l_origine_non_resta_appesa_fra_due_commit(session):
+    """In produzione expire_on_commit=False: dopo il commit l'oggetto tiene in
+    memoria l'origine che il trigger ha gia' azzerato nel database."""
+    from autosmart24.db.session import make_session_factory
+
+    prod = make_session_factory(session.get_bind())()
+    try:
+        prod.add(_annuncio("l", status="active", status_origin=stato.RICERCA_NUOVO))
+        prod.commit()
+        row = prod.get(Listing, "l")
+        cambia_stato(row, "sold", stato.CONFERMA_VENDITA)
+        prod.commit()
+        cambia_stato(row, "active", stato.RICERCA_RITORNO)
+        prod.commit()
+        cambia_stato(row, "sold", stato.CONFERMA_VENDITA)
+        prod.commit()
+    finally:
+        prod.close()
+    assert [o for _, _, o in _registro(session, "l")] == [
+        "ricerca_nuovo", "conferma_vendita", "ricerca_ritorno", "conferma_vendita",
+    ]
+
+
+def test_un_giro_vero_dichiara_ogni_cambio(session):
+    """Nascita, ritorno in vendita e vendita confermata da run_brand_sweep,
+    contro i trigger veri e con la sessione di produzione."""
+    from autosmart24.config import BrandConfig
+    from autosmart24.db.session import make_session_factory
+    from autosmart24.run_manager import run_brand_sweep
+    from autosmart24.scraping.detail_queue import DetailResult
+    from tests.test_run_manager import _client, _fake_snippet, _noop_fetch_detail
+
+    fiat = BrandConfig(slug="fiat", make_id=28, display_name="Fiat")
+    prima = dt.datetime.utcnow() - dt.timedelta(days=3)
+    for listing_id, st in (("tornato", "sold"), ("sparito", "active")):
+        session.add(Listing(
+            id=listing_id, brand="Fiat", price=10000,
+            url=f"https://www.autoscout24.it/annunci/{listing_id}",
+            first_seen_at=prima, last_seen_at=prima, last_checked_at=prima,
+            status=st, sold_at=prima if st == "sold" else None, detail_scraped=True,
+            status_origin=stato.RICERCA_NUOVO,
+        ))
+    session.commit()
+
+    def fake_crawl(client, brand_slug, make_id, **kwargs):
+        report = kwargs.get("report")
+        if report is not None:
+            report.finished = True
+        yield _fake_snippet("nuovo", 12000)
+        yield _fake_snippet("tornato", 9500)
+
+    def fake_fetch_detail(client, url):
+        if url.endswith("/sparito"):
+            return DetailResult(sold=True)
+        return _noop_fetch_detail(client, url)
+
+    prod = make_session_factory(session.get_bind())()
+    try:
+        run_brand_sweep(prod, _client, fiat, crawl_fn=fake_crawl,
+                        fetch_detail_fn=fake_fetch_detail, concurrency=1)
+    finally:
+        prod.close()
+
+    righe = session.execute(text(
+        "SELECT listing_id, status_before, status_after, origin FROM listing_status_history "
+        "WHERE origin <> 'ricerca_nuovo' OR listing_id = 'nuovo' ORDER BY id")).all()
+    assert ("nuovo", None, "active", "ricerca_nuovo") in righe
+    assert ("tornato", "sold", "active", "ricerca_ritorno") in righe
+    assert ("sparito", "active", "sold", "conferma_vendita") in righe
+    assert not [r for r in righe if r.origin == "non_dichiarata"]

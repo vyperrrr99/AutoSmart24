@@ -34,6 +34,10 @@ depends_on = None
 # clock_timestamp(): l'ora del cambio, non quella d'inizio della transazione,
 # che nel giro notturno puo' precederla di parecchi minuti.
 #
+# Attenzione: il trigger d'inserimento e' BEFORE, quindi un futuro
+# INSERT ... ON CONFLICT su listings registrerebbe una nascita anche quando
+# finisce in UPDATE o in niente. Oggi su listings non ci sono upsert.
+#
 # Nessuna chiave esterna verso listings: la storia di un annuncio cancellato
 # deve restare.
 
@@ -88,6 +92,12 @@ CREATE TRIGGER listings_registro_cancellazione
 
 
 def upgrade() -> None:
+    # La migrazione gira all'avvio del container. ADD COLUMN senza default non
+    # riscrive la tabella, ma vuole un lock esclusivo che si tiene fino alla
+    # fine: se un lettore lungo e' aperto su listings, meglio fallire in 30 s
+    # (il container riparte e riprova) che bloccare dietro di se' ogni query
+    # di dashboard e BI.
+    op.execute("SET LOCAL lock_timeout = '30s'")
     op.add_column("listings", sa.Column("status_origin", sa.String(48), nullable=True))
     op.create_table(
         "listing_status_history",
@@ -106,6 +116,16 @@ def upgrade() -> None:
         "ix_listing_status_history_recorded_at", "listing_status_history", ["recorded_at"],
     )
     op.execute(_FUNZIONI)
+    # Una riga di partenza per ogni annuncio esistente: senza, lo stato di un
+    # annuncio che non cambia mai non si ricostruisce dal registro. Scritta
+    # sotto lo stesso lock dei trigger, quindi senza buchi fra le due. Non e'
+    # un recupero del passato: dice solo lo stato al momento della migrazione.
+    op.execute("""
+        INSERT INTO listing_status_history
+            (listing_id, status_before, status_after, recorded_at, origin)
+        SELECT id, NULL, status, timezone('UTC', clock_timestamp()), 'stato_iniziale'
+          FROM listings
+    """)
 
 
 def downgrade() -> None:
@@ -114,5 +134,13 @@ def downgrade() -> None:
     op.execute("DROP TRIGGER IF EXISTS listings_registro_inserimento ON listings")
     op.execute("DROP FUNCTION IF EXISTS registra_cancellazione()")
     op.execute("DROP FUNCTION IF EXISTS registra_cambio_stato()")
-    op.drop_table("listing_status_history")
+    # Il registro NON si cancella: dopo la cancellazione della fotografia
+    # giornaliera della BI e' l'unica storia degli stati. Si mette da parte.
+    # Si rinominano anche indici e sequenza, o una nuova upgrade li troverebbe occupati.
+    op.execute("ALTER TABLE listing_status_history RENAME TO listing_status_history_archiviata")
+    for vecchio in ("listing_status_history_pkey", "ix_listing_status_history_listing",
+                    "ix_listing_status_history_recorded_at"):
+        op.execute(f"ALTER INDEX {vecchio} RENAME TO {vecchio}_archiviato")
+    op.execute("ALTER SEQUENCE listing_status_history_id_seq "
+               "RENAME TO listing_status_history_id_seq_archiviata")
     op.drop_column("listings", "status_origin")
