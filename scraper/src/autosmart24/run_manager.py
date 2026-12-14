@@ -16,6 +16,7 @@ from autosmart24.networks import resolve_canonical
 from autosmart24.scraping.change_detection import diff_sweep
 from autosmart24.scraping.concurrency import run_worker_pool
 from autosmart24.scraping.coverage import assess_coverage
+from autosmart24.marca import marca_da_salvare, stessa_marca
 from autosmart24.scraping.crawler import CrawlReport, crawl_brand
 from autosmart24.scraping.detail_queue import fetch_detail
 from autosmart24.scraping.http_client import BlockedError, RateLimitedClient
@@ -365,7 +366,7 @@ def run_brand_sweep(
                         continue
                     snippet = batch_snippets[listing_id]
                     existing_brand = existing_brand_by_id.get(listing_id)
-                    if existing_brand is not None and existing_brand != brand.display_name:
+                    if existing_brand is not None and not stessa_marca(existing_brand, brand.display_name):
                         # The id now belongs to a different car. Updating the row
                         # in place would write this car's fields, and its future
                         # price history, onto the other brand's record. Skip it:
@@ -423,7 +424,7 @@ def run_brand_sweep(
                         if row.duplicate_of is not None:
                             row.duplicate_of = resolve_canonical(session, row.id, row.duplicate_of)
                         row.cross_reference_id = snippet["cross_reference_id"]
-                        row.brand = snippet["brand"] or brand.display_name
+                        row.brand = marca_da_salvare(snippet["brand"], brand.display_name)
                         row.model = snippet["model"]
                         row.model_group = snippet["model_group"]
                         row.variant = snippet["variant"]
@@ -446,7 +447,7 @@ def run_brand_sweep(
                         Listing(
                             id=listing_id,
                             cross_reference_id=snippet["cross_reference_id"],
-                            brand=snippet["brand"] or brand.display_name,
+                            brand=marca_da_salvare(snippet["brand"], brand.display_name),
                             model=snippet["model"],
                             model_group=snippet["model_group"],
                             variant=snippet["variant"],

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from autosmart24.scraping.detail_queue import DetailResult
+from autosmart24.marca import stessa_marca
 
 
 def looks_removed(result: DetailResult, expected_brand: str) -> bool:
@@ -30,4 +31,4 @@ def looks_removed(result: DetailResult, expected_brand: str) -> bool:
     if not actual_brand:
         return False
 
-    return actual_brand.strip().casefold() != expected_brand.strip().casefold()
+    return not stessa_marca(actual_brand, expected_brand)

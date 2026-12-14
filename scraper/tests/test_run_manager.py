@@ -1843,3 +1843,52 @@ def test_una_copia_il_cui_originale_puntava_a_lei_torna_originale(db_session):
     _giro(db_session, _fake_snippet("torna-1", 15000))
 
     assert db_session.get(Listing, "torna-1").duplicate_of is None
+
+
+CITROEN = BrandConfig(slug="citroen", make_id=21, display_name="Citroen")
+
+
+def _crawl_di(*snippets):
+    def fake_crawl(client, brand_slug, make_id, **kwargs):
+        report = kwargs.get("report")
+        if report is not None:
+            report.finished = True
+        yield from snippets
+    return fake_crawl
+
+
+def test_un_annuncio_nuovo_si_salva_con_la_grafia_della_marca_seguita(db_session):
+    """Il sito scrive «Citroën», la marca seguita e' «Citroen»: salvata con la
+    dieresi, l'auto sarebbe invisibile a ogni giro successivo, che cerca per
+    marca seguita."""
+    run_brand_sweep(
+        db_session, _client, CITROEN,
+        crawl_fn=_crawl_di(_fake_snippet("c3-1", 15000, brand="Citroën")),
+        fetch_detail_fn=_noop_fetch_detail, concurrency=1,
+    )
+    assert db_session.get(Listing, "c3-1").brand == "Citroen"
+
+
+def test_una_riga_salvata_con_la_dieresi_non_e_un_riuso_di_id(db_session):
+    """Le righe gia' salvate come «Citroën» fra il 30/10 e la correzione sono la
+    stessa marca: saltarle come riuso di id e' cio' che le ha tenute ferme."""
+    now = dt.datetime(2026, 11, 1)
+    db_session.add(Listing(
+        id="c3-2", brand="Citroën", status="active", url="https://x/c3-2",
+        price=15000, first_seen_at=now, last_seen_at=now, last_checked_at=now,
+        detail_scraped=False,
+    ))
+    db_session.commit()
+
+    run = run_brand_sweep(
+        db_session, _client, CITROEN,
+        crawl_fn=_crawl_di(_fake_snippet("c3-2", 14500, brand="Citroën")),
+        fetch_detail_fn=_noop_fetch_detail, concurrency=1,
+    )
+
+    row = db_session.get(Listing, "c3-2")
+    assert row.brand == "Citroen"
+    assert row.price == 14500
+    messages = [e.message for e in db_session.query(ScrapeEvent).all()]
+    assert not any("riuso id" in m for m in messages)
+    assert run.new_listings == 0

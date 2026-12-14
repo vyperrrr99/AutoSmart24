@@ -36,3 +36,10 @@ def test_brand_comparison_ignores_case_and_padding():
     """Snippet and detail pages have been seen to differ in casing; that is not
     a reassignment."""
     assert looks_removed(DetailResult(sold=False, data=_detail(" fiat ")), "Fiat") is False
+
+
+def test_brand_comparison_ignores_accents():
+    """Dal 30/10/2026 il sito scrive «Citroën» per le auto salvate come
+    «Citroen»: non e' un riuso di id, e trattarlo come tale ha inventato 772
+    vendite in un mese."""
+    assert looks_removed(DetailResult(sold=False, data=_detail("Citroën")), "Citroen") is False
